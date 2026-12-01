@@ -41,7 +41,11 @@ export struct PollCard {
   }
 
   private canVoteNow(): boolean {
-    return !this.poll.finished && !this.hasVoted() && this.poll.permission;
+    return !this.poll.finished && !this.hasVoted() && this.poll.status !== 'removed' && this.poll.items.length > 0;
+  }
+
+  private canViewResults(): boolean {
+    return this.hasVoted() || this.poll.finished || this.poll.permission;
   }
 
   private isOptionSelected(idx: number): boolean {
@@ -142,6 +146,16 @@ export struct PollCard {
       }
       .width('100%')
 
+      if (this.poll.status === 'pending') {
+        Text('投票内容正在审核中')
+          .fontSize(11)
+          .fontColor(getTheme(this.isDark).accent)
+      } else if (this.poll.status === 'removed') {
+        Text('该投票已被删除')
+          .fontSize(11)
+          .fontColor(getTheme(this.isDark).dangerText)
+      }
+
       Column({ space: 6 }) {
         ForEach(this.poll.items, (label: string, idx: number) => {
           Column({ space: 4 }) {
@@ -164,7 +178,7 @@ export struct PollCard {
                 .fontColor(getTheme(this.isDark).textPrimary)
                 .layoutWeight(1)
 
-              if (this.hasVoted() || this.poll.finished || this.poll.results.length > 0) {
+              if (this.canViewResults()) {
                 Text(`${this.optionVotes(idx)}票 (${this.optionPercent(idx)}%)`)
                   .fontSize(11)
                   .fontColor(getTheme(this.isDark).textSecondary)
@@ -172,7 +186,7 @@ export struct PollCard {
             }
             .width('100%')
 
-            if (this.hasVoted() || this.poll.finished || this.poll.results.length > 0) {
+            if (this.canViewResults()) {
               Stack({ alignContent: Alignment.Start }) {
                 Row()
                   .width('100%')
@@ -209,7 +223,7 @@ export struct PollCard {
             this.toggleOption(idx);
           })
         }, (label: string, idx: number) =>
-          `${this.isDark ? 'd' : 'l'}_${this.poll.pollId}_${idx}_${this.selectedIndices.join(',')}_${this.poll.votes}_${this.poll.myPoll.join(',')}`
+          `${this.isDark ? 'd' : 'l'}_${this.poll.pollId}_${idx}_${this.selectedIndices.join(',')}_${this.poll.votes}_${this.poll.myPoll.join(',')}_${this.poll.finished ? 1 : 0}_${this.poll.permission ? 1 : 0}_${this.poll.status}`
         )
       }
       .width('100%')
@@ -237,10 +251,10 @@ export struct PollCard {
         Text('你已参与此投票')
           .fontSize(11)
           .fontColor(getTheme(this.isDark).successText)
-      } else if (!this.poll.finished && !this.poll.permission) {
-        Text('当前账号暂无此投票权限或需要先登录')
+      } else if (this.poll.status === 'removed') {
+        Text('该投票已不可用')
           .fontSize(11)
-          .fontColor(getTheme(this.isDark).textMuted)
+          .fontColor(getTheme(this.isDark).dangerText)
       }
     }
     .width('100%')
