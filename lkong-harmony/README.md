@@ -97,7 +97,7 @@ hdc install -r entry/build/default/outputs/default/entry-default-signed.hap
 ```text
 lkong-harmony/
 ├─ AppScope/
-│  ├─ app.json5                       # 应用包名与版本信息（当前 1.6.0 / 1006000）
+│  ├─ app.json5                       # 应用包名与版本信息（当前 1.6.1 / 1006001）
 │  └─ resources/base/element/string.json
 ├─ entry/src/main/
 │  ├─ module.json5                    # 权限（仅 INTERNET）、phone+tablet 与 lkong.com 深链声明

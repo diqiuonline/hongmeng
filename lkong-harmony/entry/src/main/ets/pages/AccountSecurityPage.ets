@@ -633,7 +633,10 @@ export struct AccountSecurityPage {
                           )
                           .fontColor(this.verifyChannel === 'phone' ? Color.White : getTheme(this.isDark).textPrimary)
                           .onClick(() => {
-                            this.verifyChannel = 'phone';
+                            if (this.verifyChannel !== 'phone') {
+                              this.verifyChannel = 'phone';
+                              this.identityCode = '';
+                            }
                           })
                       }
                       if (this.info.email.length > 0) {
@@ -646,7 +649,10 @@ export struct AccountSecurityPage {
                           )
                           .fontColor(this.verifyChannel === 'email' ? Color.White : getTheme(this.isDark).textPrimary)
                           .onClick(() => {
-                            this.verifyChannel = 'email';
+                            if (this.verifyChannel !== 'email') {
+                              this.verifyChannel = 'email';
+                              this.identityCode = '';
+                            }
                           })
                       }
                     }
@@ -654,10 +660,10 @@ export struct AccountSecurityPage {
 
                     Row({ space: 8 }) {
                       TextInput({
-                        placeholder: '输入身份验证码',
+                        placeholder: this.verifyChannel === 'email' ? '输入邮箱验证码' : '输入短信验证码',
                         text: this.identityCode
                       })
-                        .type(InputType.Number)
+                        .type(this.verifyChannel === 'phone' ? InputType.Number : InputType.Normal)
                         .height(40)
                         .fontSize(14)
                         .fontColor(getTheme(this.isDark).textPrimary)
@@ -732,6 +738,7 @@ export struct AccountSecurityPage {
                         placeholder: this.activeAction === 'email' ? '输入新邮箱地址' : '输入新手机号',
                         text: this.newTargetInput
                       })
+                        .type(this.activeAction === 'email' ? InputType.Email : InputType.PhoneNumber)
                         .height(40)
                         .fontSize(14)
                         .fontColor(getTheme(this.isDark).textPrimary)
@@ -743,10 +750,10 @@ export struct AccountSecurityPage {
 
                       Row({ space: 8 }) {
                         TextInput({
-                          placeholder: '输入新目标收到的验证码',
+                          placeholder: this.activeAction === 'email' ? '输入新邮箱验证码' : '输入新手机验证码',
                           text: this.newTargetCode
                         })
-                          .type(InputType.Number)
+                          .type(this.activeAction === 'phone' ? InputType.Number : InputType.Normal)
                           .height(40)
                           .fontSize(14)
                           .fontColor(getTheme(this.isDark).textPrimary)
