@@ -10,9 +10,5 @@
 /.clang-tidy
 **/.test
 /.appanalyzer
-/sign/*.p12
-/sign/*.csr
-/sign/*.cer
-/sign/*.p7b
-/sign/keystore-password.txt
+/sign/
 /.sign

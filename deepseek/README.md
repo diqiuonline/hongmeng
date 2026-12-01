@@ -144,7 +144,7 @@ python scripts/build_low_cpu.py --mode release --cores 4
 ### 4.3 不开启开发者模式的真机部署（AGC 仅测试）
 
 1. 在 AppGallery Connect 创建 HarmonyOS 应用，包名 **`com.nihaoa.aichat`**（创建后不可修改），应用名称 `AI 对话助手`；
-2. 复用现有发布证书 `sign/deepseek.cer` / `deepseek.p12`，为新应用申请**新的发布 Profile**，下载后命名为 `sign/aichatRelease.p7b`（详见 [sign/README.md](sign/README.md)）；
+2. 复用现有发布证书 `sign/deepseek.cer` / `deepseek.p12`，为新应用申请**新的发布 Profile**，下载后命名为 `sign/aichatRelease.p7b`（`sign/` 目录仅本地留存，已整体忽略不提交仓库）；
 3. 运行低核构建与签名脚本：
 
    ```bash
