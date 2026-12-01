@@ -8,11 +8,11 @@
 
 | 项目 | 目录 | 包名 | 版本 | 文档 |
 |---|---|---|---|---|
-| **龙空 HarmonyOS 客户端** | [`lkong-harmony/`](./lkong-harmony/) | `com.nihaoa.lkong` | `1.5.0` | [README](./lkong-harmony/README.md) · [更新日志](./lkong-harmony/CHANGELOG.md) |
+| **龙空 HarmonyOS 客户端** | [`lkong-harmony/`](./lkong-harmony/) | `com.nihaoa.lkong` | `1.6.0` | [README](./lkong-harmony/README.md) · [更新日志](./lkong-harmony/CHANGELOG.md) |
 | **AI 对话助手** | [`deepseek/`](./deepseek/) | `com.nihaoa.aichat` | `1.2.0` | [README](./deepseek/README.md) |
 
 ### 龙空 HarmonyOS 客户端
-龙的天空论坛非官方原生客户端（API 26 / ArkTS），基于官方 GraphQL API 实现：首页 / 版块 / 主页 / 通知全站多 Tab 左右滑动、版块排序与今日热门、每日自动签到、综合搜索、云端收藏夹、富文本 / 动态表情 / 图片混排与缩放保存、发帖 / 回帖 / 编辑 / 传图、龙币评分、个人帖子详情与站内私信。详细说明见 [lkong-harmony/README.md](./lkong-harmony/README.md) 与 [更新日志](./lkong-harmony/CHANGELOG.md)。
+龙的天空论坛非官方原生客户端（API 26 / ArkTS，支持手机与平板），基于官方 GraphQL API 实现：全站多 Tab 左右滑动与外部深链直达、版块关注/置顶与今日热门、每日自动签到、书评/书单/龙空书库、综合搜索（含书籍）、云端收藏夹、富文本/投票/动态表情/看图保存、发帖/回帖/无损编辑提醒/`@提及`/传图、龙币评分、举报与云端黑名单 + 关键词屏蔽、关注/粉丝列表、站内私信及账号安全与绑定管理。详细说明见 [lkong-harmony/README.md](./lkong-harmony/README.md) 与 [更新日志](./lkong-harmony/CHANGELOG.md)。
 
 ### AI 对话助手
 原生第三方 AI 对话客户端，直连网页端协议，支持 Native C++ NAPI 多线程 + 纯 ArkTS `taskpool` 求解 `DeepSeekHashV1` PoW、流式 SSE JSON-Patch 解析、多分支消息树、Markdown / 代码块 / LaTeX 公式渲染及图片 / 文档 OCR 上传。详细说明见 [deepseek/README.md](./deepseek/README.md)。
@@ -79,7 +79,7 @@ python scripts/rebuild_and_sign.py --cores 4
 
 - 本仓库中的所有应用均为**非官方第三方客户端**，与 DeepSeek、龙的天空（`lkong.com`）官方没有任何隶属、授权或合作关系，亦不主张任何第三方商标权。
 - 本仓库仅分享源码以供 HarmonyOS NEXT / ArkTS 技术学习与交流参考，**不提供预编译安装包**。
-- 登录凭证（如 `userToken`、`Cookie`、`EGG_SESS`）仅保存在本地应用沙箱 `Preferences` 中；客户端不实现任何验证码破解、人机验证绕过或批量抓取功能。
+- 登录凭证（如 `userToken`、`Cookie`、`EGG_SESS`）仅保存在本地系统安全存储（`AssetStoreKit` / HUKS）或本地应用沙箱 `Preferences` 中（禁用云备份）；客户端不实现任何验证码破解、人机验证绕过或批量抓取功能。
 - 任何人获取、编译或运行本仓库代码时，须自行遵守目标服务平台的使用条款及相关法律法规，并自行承担使用风险。
 
 ---

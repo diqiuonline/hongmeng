@@ -14,6 +14,7 @@ const MAX_SEARCH_HISTORY = 10;
 export class ForumOrderPrefs {
   private static instance: ForumOrderPrefs = new ForumOrderPrefs();
   private prefs: preferences.Preferences | null = null;
+  private initPromise: Promise<void> | null = null;
   private initialized: boolean = false;
   private pinnedFids: number[] = [];
   private orderFids: number[] = [];
@@ -27,6 +28,19 @@ export class ForumOrderPrefs {
     if (this.initialized) {
       return;
     }
+    if (this.initPromise !== null) {
+      await this.initPromise;
+      return;
+    }
+    this.initPromise = this.doInit(context);
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
+
+  private async doInit(context: common.Context): Promise<void> {
     try {
       this.prefs = await preferences.getPreferences(context, { name: PREF_NAME });
       const rawPinned = String(await this.prefs.get(KEY_PINNED_FIDS, '[]'));
@@ -35,35 +49,14 @@ export class ForumOrderPrefs {
       this.pinnedFids = parseNumberArray(rawPinned);
       this.orderFids = parseNumberArray(rawOrder);
       this.searchHistory = parseStringArray(rawHistory);
+      this.initialized = true;
     } catch (error) {
       this.prefs = null;
     }
-    this.initialized = true;
-  }
-
-  getPinnedFids(): number[] {
-    const copy: number[] = [];
-    for (const fid of this.pinnedFids) {
-      copy.push(fid);
-    }
-    return copy;
-  }
-
-  getOrderFids(): number[] {
-    const copy: number[] = [];
-    for (const fid of this.orderFids) {
-      copy.push(fid);
-    }
-    return copy;
   }
 
   isPinned(fid: number): boolean {
-    for (const item of this.pinnedFids) {
-      if (item === fid) {
-        return true;
-      }
-    }
-    return false;
+    return containsNumber(this.pinnedFids, fid);
   }
 
   applyOrder(forums: Forum[]): Forum[] {
@@ -115,37 +108,88 @@ export class ForumOrderPrefs {
     return result;
   }
 
-  async togglePin(fid: number, allForums: Forum[]): Promise<void> {
-    const ordered = this.applyOrder(allForums);
-    const nextPinned: number[] = [];
-    const currentlyPinned = this.isPinned(fid);
-
-    if (currentlyPinned) {
+  /**
+   * 供版块详情页直接切换置顶状态（不依赖首页完整版块列表快照）。
+   */
+  async togglePinStandalone(fid: number): Promise<boolean> {
+    if (fid <= 0) {
+      return false;
+    }
+    if (this.isPinned(fid)) {
+      const nextPinned: number[] = [];
       for (const item of this.pinnedFids) {
         if (item !== fid) {
           nextPinned.push(item);
         }
       }
-      // 取消置顶后保留在自定义顺序的普通区靠前位置，便于用户感知
-      const nextOrder: number[] = [];
-      for (const item of nextPinned) {
-        nextOrder.push(item);
+      this.pinnedFids = nextPinned;
+      const nextOrder: number[] = [fid];
+      for (const item of this.orderFids) {
+        if (item !== fid && !containsNumber(nextPinned, item)) {
+          nextOrder.push(item);
+        }
       }
-      nextOrder.push(fid);
+      this.orderFids = nextOrder;
+      await this.saveForumOrder();
+      return false;
+    } else {
+      const nextPinned: number[] = [];
+      for (const item of this.pinnedFids) {
+        nextPinned.push(item);
+      }
+      nextPinned.push(fid);
+      this.pinnedFids = nextPinned;
+      await this.saveForumOrder();
+      return true;
+    }
+  }
+
+  async togglePin(fid: number, allForums: Forum[]): Promise<void> {
+    const ordered = this.applyOrder(allForums);
+    const visibleSet = new Set<number>();
+    for (const forum of allForums) {
+      visibleSet.add(forum.fid);
+    }
+
+    const currentlyPinned = this.isPinned(fid);
+    if (currentlyPinned) {
+      const nextPinned: number[] = [];
+      for (const item of this.pinnedFids) {
+        if (item !== fid) {
+          nextPinned.push(item);
+        }
+      }
+      // 取消置顶后排在普通区首位，不再向 orderFids 冗余写入置顶项
+      const nextOrder: number[] = [fid];
       for (const forum of ordered) {
         if (forum.fid !== fid && !containsNumber(nextPinned, forum.fid)) {
           nextOrder.push(forum.fid);
         }
       }
+      // 保留不在当前列表快照里的其他已排序 fid
+      for (const oldFid of this.orderFids) {
+        if (!visibleSet.has(oldFid) && !containsNumber(nextPinned, oldFid) && !containsNumber(nextOrder, oldFid)) {
+          nextOrder.push(oldFid);
+        }
+      }
       this.pinnedFids = nextPinned;
       this.orderFids = nextOrder;
     } else {
+      const nextPinned: number[] = [];
       for (const forum of ordered) {
         if (this.isPinned(forum.fid)) {
           nextPinned.push(forum.fid);
         }
       }
-      nextPinned.push(fid);
+      // 保留不在当前列表快照里的隐藏置顶项
+      for (const oldPin of this.pinnedFids) {
+        if (!visibleSet.has(oldPin) && !containsNumber(nextPinned, oldPin)) {
+          nextPinned.push(oldPin);
+        }
+      }
+      if (!containsNumber(nextPinned, fid)) {
+        nextPinned.push(fid);
+      }
       this.pinnedFids = nextPinned;
     }
 
@@ -162,10 +206,12 @@ export class ForumOrderPrefs {
     onlyPinnedScope: boolean
   ): Promise<void> {
     const ordered = this.applyOrder(allForums);
+    const visibleSet = new Set<number>();
     const pinnedList: number[] = [];
     const unpinnedList: number[] = [];
 
     for (const forum of ordered) {
+      visibleSet.add(forum.fid);
       if (this.isPinned(forum.fid)) {
         pinnedList.push(forum.fid);
       } else {
@@ -175,6 +221,11 @@ export class ForumOrderPrefs {
 
     if (onlyPinnedScope || this.isPinned(fid)) {
       if (reorderNumberList(pinnedList, fid, direction)) {
+        for (const oldPin of this.pinnedFids) {
+          if (!visibleSet.has(oldPin) && !containsNumber(pinnedList, oldPin)) {
+            pinnedList.push(oldPin);
+          }
+        }
         this.pinnedFids = pinnedList;
         await this.saveForumOrder();
       }
@@ -182,14 +233,12 @@ export class ForumOrderPrefs {
     }
 
     if (reorderNumberList(unpinnedList, fid, direction)) {
-      const mergedOrder: number[] = [];
-      for (const item of pinnedList) {
-        mergedOrder.push(item);
+      for (const oldOrder of this.orderFids) {
+        if (!visibleSet.has(oldOrder) && !this.isPinned(oldOrder) && !containsNumber(unpinnedList, oldOrder)) {
+          unpinnedList.push(oldOrder);
+        }
       }
-      for (const item of unpinnedList) {
-        mergedOrder.push(item);
-      }
-      this.orderFids = mergedOrder;
+      this.orderFids = unpinnedList;
       await this.saveForumOrder();
     }
   }
@@ -215,9 +264,23 @@ export class ForumOrderPrefs {
     if (trimmed.length === 0) {
       return;
     }
+    if (this.searchHistory.length > 0 && this.searchHistory[0] === trimmed) {
+      return;
+    }
     const next: string[] = [trimmed];
     for (const item of this.searchHistory) {
       if (item !== trimmed && next.length < MAX_SEARCH_HISTORY) {
+        next.push(item);
+      }
+    }
+    this.searchHistory = next;
+    await this.saveSearchHistory();
+  }
+
+  async removeSearchHistoryItem(keyword: string): Promise<void> {
+    const next: string[] = [];
+    for (const item of this.searchHistory) {
+      if (item !== keyword) {
         next.push(item);
       }
     }

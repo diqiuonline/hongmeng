@@ -1,6 +1,5 @@
 /**
  * 领域模型与统一错误类型。
- * 这里只保留浏览和登录所需的最小字段，避免把站点内部结构直接泄漏到 UI 层。
  */
 
 export interface Forum {
@@ -9,6 +8,31 @@ export interface Forum {
   avatarUrl: string;
   todayPostNum: number;
   info: string;
+}
+
+export interface ThreadTag {
+  id: number;
+  name: string;
+}
+
+export interface TopThreadItem {
+  tid: number;
+  fid: number;
+  title: string;
+  authorName: string;
+  authorId: number;
+}
+
+export interface ForumDetailInfo {
+  fid: number;
+  name: string;
+  avatarUrl: string;
+  official: boolean;
+  isFollow: boolean;
+  info: string;
+  followers: number;
+  threads: number;
+  todayPostNum: number;
 }
 
 export interface ThreadSummary {
@@ -21,6 +45,9 @@ export interface ThreadSummary {
   lastPostTime: string;
   isDigest: boolean;
   isTop: boolean;
+  highlight: number;
+  isLocked: boolean;
+  tags: ThreadTag[];
   forumName: string;
   fid: number;
 }
@@ -37,6 +64,8 @@ export interface ThreadDetail {
   fid: number;
   firstPid: string;
   isLocked: boolean;
+  highlight: number;
+  tags: ThreadTag[];
   resolvedPage: number;
 }
 
@@ -66,10 +95,32 @@ export interface PostItem {
   authorId: number;
   postTime: string;
   contentHtml: string;
-  subject: string;
   isAuthor: boolean;
   quote: PostQuote | null;
   rates: PostRateItem[];
+}
+
+export interface PollOptionResult {
+  index: number;
+  label: string;
+  votes: number;
+}
+
+export interface PollItem {
+  pollId: string;
+  uid: number;
+  title: string;
+  size: number;
+  max: number;
+  items: string[];
+  results: number[];
+  endTime: string;
+  dateline: string;
+  finished: boolean;
+  status: string;
+  votes: number;
+  myPoll: number[];
+  permission: boolean;
 }
 
 export interface UploadedImage {
@@ -107,6 +158,7 @@ export interface NoticeItem {
   pid: string;
   title: string;
   summary: string;
+  fullContent: string;
   actorId: number;
   actorName: string;
   replyUsers: NoticeReplyUser[];
@@ -130,6 +182,8 @@ export interface AtMeItem {
   dateline: string;
   contentHtml: string;
   typeName: string;
+  bookBid: number;
+  bookTitle: string;
 }
 
 export interface AtMeListResult {
@@ -174,6 +228,48 @@ export interface CurrentUser {
   uid: number;
   name: string;
   avatar: string;
+}
+
+export interface QuickUserItem {
+  uid: number;
+  name: string;
+  avatarUrl: string;
+}
+
+export interface RelationUserItem {
+  uid: number;
+  name: string;
+  avatarUrl: string;
+  isFollow: boolean;
+  verifyInfo: string;
+  verifyType: string;
+}
+
+export interface RelationForumItem {
+  fid: number;
+  name: string;
+  avatarUrl: string;
+  isFollow: boolean;
+  official: boolean;
+}
+
+export interface BlacklistUserItem {
+  uid: number;
+  name: string;
+  avatarUrl: string;
+  dateline: string;
+  remark: string;
+}
+
+export interface AccountBindInfo {
+  uid: number;
+  name: string;
+  email: string;
+  phone: string;
+  gender: number;
+  money: number;
+  disableChangeAvatar: boolean;
+  disableDeactivate: boolean;
 }
 
 export interface HomeData {
@@ -278,6 +374,7 @@ export interface UserPostItem {
   quoteContentHtml: string;
   bookBid: number;
   bookTitle: string;
+  bookAuthor: string;
   bookScore: number;
 }
 
@@ -309,6 +406,8 @@ export interface FavoriteEntry {
   dateline: string;
   contentHtml: string;
   typeName: string;
+  bookBid: number;
+  bookTitle: string;
 }
 
 export interface FavoriteGroupDetailData {
@@ -319,6 +418,8 @@ export interface FavoriteGroupDetailData {
 
 export interface ForumPageData {
   forumName: string;
+  forumInfo: ForumDetailInfo | null;
+  topThreads: TopThreadItem[];
   threads: ThreadSummary[];
   page: number;
 }
@@ -389,6 +490,115 @@ export interface PunchInfo {
   punchHighestDay: number;
 }
 
+// 书库 / 书评 / 书单模型
+export interface BookSummary {
+  bid: number;
+  title: string;
+  author: string;
+  coverUrl: string;
+  wordCount: number;
+  finished: boolean;
+  tags: string[];
+  intro: string;
+  score: number;
+  rateCount: number;
+}
+
+export interface BookCatalogResult {
+  list: BookSummary[];
+  categories: string[];
+  nextCursor: string;
+  hasMore: boolean;
+}
+
+export interface BookReviewItem {
+  rid: number;
+  bid: number;
+  tid: number;
+  pid: string;
+  authorId: number;
+  authorName: string;
+  authorAvatarUrl: string;
+  score: number;
+  contentHtml: string;
+  dateline: string;
+  lastPostTime: string;
+  replies: number;
+  likes: number;
+  likedUp: boolean;
+  likedDown: boolean;
+  gems: number;
+  bookTitle: string;
+  bookAuthor: string;
+  bookCoverUrl: string;
+}
+
+export interface BookReviewListResult {
+  items: BookReviewItem[];
+  hasMore: boolean;
+}
+
+export interface BookDetailData {
+  book: BookSummary;
+  myRate: number;
+  banned: boolean;
+  link: string;
+  ratePercents: number[];
+}
+
+export interface BookReviewDetailData {
+  review: BookReviewItem;
+  book: BookSummary;
+  firstPid: string;
+  isLocked: boolean;
+  views: number;
+  resolvedPage: number;
+  posts: PostItem[];
+}
+
+export interface BookListSummary {
+  listId: string;
+  uid: number;
+  title: string;
+  description: string;
+  category: string;
+  bookCount: number;
+  viewCount: number;
+  favoritedCount: number;
+  createdAt: string;
+  lastActiveAt: string;
+  authorName: string;
+  authorAvatarUrl: string;
+  isFavorited: boolean;
+}
+
+export interface BookListPageResult {
+  items: BookListSummary[];
+  hasMore: boolean;
+  total: number;
+}
+
+export interface BookListBookItem {
+  listId: string;
+  bid: number;
+  addedAt: string;
+  myRate: number;
+  book: BookSummary;
+  commentCount: number;
+  addListCount: number;
+  recentReviewContent: string;
+  recentReviewRid: number;
+  recentReviewScore: number;
+}
+
+export interface BookListDetailData {
+  bookList: BookListSummary;
+  books: BookListBookItem[];
+  hasMore: boolean;
+  total: number;
+  page: number;
+}
+
 export class InlineKind {
   static readonly TEXT: string = 'text';
   static readonly EMOTION: string = 'emotion';
@@ -413,6 +623,8 @@ export class BlockKind {
   static readonly CODE_BLOCK: string = 'code_block';
   static readonly IMAGE: string = 'image';
   static readonly DIVIDER: string = 'divider';
+  static readonly POLL: string = 'poll';
+  static readonly VIDEO: string = 'video';
 }
 
 export interface PostBlock {
@@ -422,6 +634,8 @@ export interface PostBlock {
   imageAlt: string;
   imageWidth: number;
   imageHeight: number;
+  pollId: string;
+  videoUrl: string;
 }
 
 /**
@@ -432,6 +646,7 @@ export class ErrorKind {
   static readonly AUTH: string = 'AUTH';
   static readonly HTTP: string = 'HTTP';
   static readonly PARSE: string = 'PARSE';
+  static readonly CANCELLED: string = 'CANCELLED';
   static readonly UNKNOWN: string = 'UNKNOWN';
 }
 

@@ -15,9 +15,15 @@ import { DisplayPrefs } from '../store/DisplayPrefs';
 import { StateView } from '../components/StateView';
 import { safeAvatarInitial } from '../utils/AvatarUtils';
 import { renderPostSummary } from '../utils/ContentUtils';
-import { KEY_NOTICE_COUNT_DIRTY, KEY_PM_LIST_DIRTY } from '../utils/AppConfig';
+import {
+  KEY_NOTICE_COUNT_DIRTY,
+  KEY_PM_LIST_DIRTY,
+  KEY_SESSION_EPOCH,
+  KEY_USER_FOLLOW_SEQ
+} from '../utils/AppConfig';
 import {
   AppNavigator,
+  BookDetailRouteParams,
   MessageChatRouteParams,
   Routes,
   ThreadRouteParams,
@@ -28,8 +34,44 @@ import { formatTime } from '../utils/TimeUtils';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
 import { getHostContext, showToast } from '../utils/UiUtils';
 
+@Component
+struct NotifyAvatar {
+  @Prop @Watch('onUrlChange') avatarUrl: string = '';
+  @Prop labelName: string = '';
+  @Prop sizeVp: number = 40;
+  @StorageProp(KEY_IS_DARK) isDark: boolean = false;
+  @State failed: boolean = false;
+
+  onUrlChange(): void {
+    this.failed = false;
+  }
+
+  build() {
+    if (this.avatarUrl.length > 0 && !this.failed) {
+      Image(this.avatarUrl)
+        .width(this.sizeVp)
+        .height(this.sizeVp)
+        .borderRadius(this.sizeVp / 2)
+        .objectFit(ImageFit.Cover)
+        .onError(() => {
+          this.failed = true;
+        })
+    } else {
+      Text(safeAvatarInitial(this.labelName))
+        .width(this.sizeVp)
+        .height(this.sizeVp)
+        .borderRadius(this.sizeVp / 2)
+        .backgroundColor(getTheme(this.isDark).accentBg)
+        .fontColor(getTheme(this.isDark).accent)
+        .fontSize(Math.max(12, Math.round(this.sizeVp * 0.4)))
+        .fontWeight(FontWeight.Medium)
+        .textAlign(TextAlign.Center)
+    }
+  }
+}
+
 /**
- * 站内消息通知中心：通知（回复/版务/系统公告）、@我、我的评分、新增粉丝（支持回关）与站内私信会话列表。
+ * 站内消息通知中心：通知（回复/版务/系统公告弹窗）、@我、我的评分、新增粉丝（支持回关）与站内私信会话列表。
  */
 @Component
 export struct NotificationsPage {
@@ -45,6 +87,7 @@ export struct NotificationsPage {
   @State noticesNextDate: string = '';
   @State noticesError: string = '';
   @State noticesNeedLogin: boolean = false;
+  @State detailNotice: NoticeItem | null = null;
 
   @State atMes: AtMeItem[] = [];
   @State atMesLoaded: boolean = false;
@@ -90,29 +133,111 @@ export struct NotificationsPage {
   @State deletingPm: boolean = false;
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
+  @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChange') sessionEpoch: number = 0;
+  @StorageProp(KEY_USER_FOLLOW_SEQ) @Watch('onUserFollowSeqChange') userFollowSeq: number = 0;
+
   private tabsController: TabsController = new TabsController();
   private bootstrapped: boolean = false;
+  private disappeared: boolean = false;
+  private noticesSeq: number = 0;
+  private atMesSeq: number = 0;
+  private rateSeq: number = 0;
+  private fansSeq: number = 0;
+  private pmSeq: number = 0;
+  private noticesFetching: boolean = false;
+  private atMesFetching: boolean = false;
+  private rateFetching: boolean = false;
+  private fansFetching: boolean = false;
+  private pmFetching: boolean = false;
 
   aboutToAppear(): void {
     this.bootstrap();
+  }
+
+  aboutToDisappear(): void {
+    this.disappeared = true;
+  }
+
+  onSessionEpochChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    this.resetAllTabs();
+    this.refreshCurrentTab(false);
+  }
+
+  onUserFollowSeqChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    if (this.fansLoaded && !this.fansFetching && CookieStore.getInstance().hasCookie()) {
+      this.loadFansNotices(false, true);
+    }
+  }
+
+  private resetAllTabs(): void {
+    this.noticeCount = null;
+    this.notices = [];
+    this.noticesLoaded = false;
+    this.noticesHasMore = false;
+    this.noticesNextDate = '';
+    this.noticesError = '';
+    this.noticesNeedLogin = false;
+
+    this.atMes = [];
+    this.atMesLoaded = false;
+    this.atMesHasMore = false;
+    this.atMesNextDate = '';
+    this.atMesError = '';
+    this.atMesNeedLogin = false;
+
+    this.rateNotices = [];
+    this.rateLoaded = false;
+    this.rateHasMore = false;
+    this.rateNextDate = '';
+    this.rateError = '';
+    this.rateNeedLogin = false;
+
+    this.fansNotices = [];
+    this.fansLoaded = false;
+    this.fansHasMore = false;
+    this.fansNextDate = '';
+    this.fansError = '';
+    this.fansNeedLogin = false;
+
+    this.pmConversations = [];
+    this.pmLoaded = false;
+    this.pmHasMore = false;
+    this.pmNextDate = '';
+    this.pmError = '';
+    this.pmNeedLogin = false;
   }
 
   private async bootstrap(): Promise<void> {
     const ctx = getHostContext(this.getUIContext());
     await CookieStore.getInstance().ensureInit(ctx);
     await DisplayPrefs.getInstance().ensureInit(ctx);
+    if (this.disappeared) {
+      return;
+    }
     this.bootstrapped = true;
-    await this.loadCounts();
-    await this.loadNotices(false);
+    await this.loadNotices(false, false);
   }
 
   private async loadCounts(): Promise<void> {
+    if (this.disappeared) {
+      return;
+    }
     if (!CookieStore.getInstance().hasCookie()) {
       this.noticeCount = null;
       return;
     }
     try {
-      this.noticeCount = await LkongApi.getInstance().getNoticeCount();
+      const counts = await LkongApi.getInstance().getNoticeCount(() => !this.disappeared);
+      if (this.disappeared) {
+        return;
+      }
+      this.noticeCount = counts;
       AppStorage.setOrCreate(KEY_NOTICE_COUNT_DIRTY, true);
     } catch (error) {
       // 角标拉取失败不阻塞消息列表展示。
@@ -167,26 +292,28 @@ export struct NotificationsPage {
       return;
     }
     this.activeTab = index;
-    if (index === 0 && !this.noticesLoaded && !this.noticesLoading) {
-      this.loadNotices(false);
-    } else if (index === 1 && !this.atMesLoaded && !this.atMesLoading) {
-      this.loadAtMes(false);
-    } else if (index === 2 && !this.rateLoaded && !this.rateLoading) {
-      this.loadRateNotices(false);
-    } else if (index === 3 && !this.fansLoaded && !this.fansLoading) {
-      this.loadFansNotices(false);
-    } else if (index === 4 && !this.pmLoaded && !this.pmLoading) {
-      this.loadPmConversations(false);
+    if (index === 0 && !this.noticesLoaded && !this.noticesFetching) {
+      this.loadNotices(false, false);
+    } else if (index === 1 && !this.atMesLoaded && !this.atMesFetching) {
+      this.loadAtMes(false, false);
+    } else if (index === 2 && !this.rateLoaded && !this.rateFetching) {
+      this.loadRateNotices(false, false);
+    } else if (index === 3 && !this.fansLoaded && !this.fansFetching) {
+      this.loadFansNotices(false, false);
+    } else if (index === 4 && !this.pmLoaded && !this.pmFetching) {
+      this.loadPmConversations(false, false);
     }
   }
 
   private switchTab(index: number): void {
-    this.applyTabChange(index);
+    if (index === this.activeTab) {
+      return;
+    }
     this.tabsController.changeIndex(index);
+    this.applyTabChange(index);
   }
 
   private refreshCurrentTab(fromPull: boolean = false): void {
-    this.loadCounts();
     if (this.activeTab === 0) {
       this.loadNotices(false, fromPull);
     } else if (this.activeTab === 1) {
@@ -202,11 +329,14 @@ export struct NotificationsPage {
 
   private async loadNotices(loadMore: boolean, fromPull: boolean = false): Promise<void> {
     if (loadMore) {
-      if (this.noticesLoadingMore || !this.noticesHasMore || this.noticesNextDate.length === 0) {
+      if (this.noticesFetching || this.noticesLoadingMore || !this.noticesHasMore || this.noticesNextDate.length === 0) {
         return;
       }
       this.noticesLoadingMore = true;
     } else {
+      if (this.noticesFetching && !fromPull) {
+        return;
+      }
       if (!fromPull) {
         this.noticesLoading = true;
       }
@@ -214,15 +344,31 @@ export struct NotificationsPage {
       this.noticesNeedLogin = false;
     }
 
+    const seq = this.noticesSeq + 1;
+    this.noticesSeq = seq;
+    this.noticesFetching = true;
     try {
-      const res = await LkongApi.getInstance().getNotices(loadMore ? this.noticesNextDate : '');
+      const res = await LkongApi.getInstance().getNotices(
+        loadMore ? this.noticesNextDate : '',
+        () => !this.disappeared && this.noticesSeq === seq
+      );
+      if (this.disappeared || this.noticesSeq !== seq) {
+        return;
+      }
       if (loadMore) {
+        const seen = new Set<string>();
         const merged: NoticeItem[] = [];
         for (const item of this.notices) {
           merged.push(item);
+          const k = item.id.length > 0 ? item.id : `${item.tid}_${item.pid}_${item.dateline}`;
+          seen.add(k);
         }
         for (const item of res.items) {
-          merged.push(item);
+          const k = item.id.length > 0 ? item.id : `${item.tid}_${item.pid}_${item.dateline}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            merged.push(item);
+          }
         }
         this.notices = merged;
       } else {
@@ -230,29 +376,44 @@ export struct NotificationsPage {
         this.noticesLoaded = true;
         this.loadCounts();
       }
-      this.noticesHasMore = res.hasMore;
+      this.noticesHasMore = res.hasMore && res.nextDate.length > 0;
       this.noticesNextDate = res.nextDate;
     } catch (error) {
+      if (this.disappeared || this.noticesSeq !== seq) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.CANCELLED) {
+        return;
+      }
       if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        this.noticesLoaded = false;
         this.noticesNeedLogin = true;
         this.noticesError = error.message;
-      } else if (!loadMore) {
+      } else if (loadMore) {
+        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '加载更多通知失败');
+      } else {
         this.noticesError = error instanceof ApiError ? error.message : '站内通知加载失败，请重试。';
       }
     } finally {
-      this.noticesLoading = false;
-      this.noticesRefreshing = false;
-      this.noticesLoadingMore = false;
+      if (!this.disappeared && this.noticesSeq === seq) {
+        this.noticesFetching = false;
+        this.noticesLoading = false;
+        this.noticesRefreshing = false;
+        this.noticesLoadingMore = false;
+      }
     }
   }
 
   private async loadAtMes(loadMore: boolean, fromPull: boolean = false): Promise<void> {
     if (loadMore) {
-      if (this.atMesLoadingMore || !this.atMesHasMore || this.atMesNextDate.length === 0) {
+      if (this.atMesFetching || this.atMesLoadingMore || !this.atMesHasMore || this.atMesNextDate.length === 0) {
         return;
       }
       this.atMesLoadingMore = true;
     } else {
+      if (this.atMesFetching && !fromPull) {
+        return;
+      }
       if (!fromPull) {
         this.atMesLoading = true;
       }
@@ -260,15 +421,31 @@ export struct NotificationsPage {
       this.atMesNeedLogin = false;
     }
 
+    const seq = this.atMesSeq + 1;
+    this.atMesSeq = seq;
+    this.atMesFetching = true;
     try {
-      const res = await LkongApi.getInstance().getAtMe(loadMore ? this.atMesNextDate : '');
+      const res = await LkongApi.getInstance().getAtMe(
+        loadMore ? this.atMesNextDate : '',
+        () => !this.disappeared && this.atMesSeq === seq
+      );
+      if (this.disappeared || this.atMesSeq !== seq) {
+        return;
+      }
       if (loadMore) {
+        const seen = new Set<string>();
         const merged: AtMeItem[] = [];
         for (const item of this.atMes) {
           merged.push(item);
+          const k = item.pid.length > 0 ? item.pid : `${item.tid}_${item.authorId}_${item.dateline}`;
+          seen.add(k);
         }
         for (const item of res.items) {
-          merged.push(item);
+          const k = item.pid.length > 0 ? item.pid : `${item.tid}_${item.authorId}_${item.dateline}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            merged.push(item);
+          }
         }
         this.atMes = merged;
       } else {
@@ -276,29 +453,44 @@ export struct NotificationsPage {
         this.atMesLoaded = true;
         this.loadCounts();
       }
-      this.atMesHasMore = res.hasMore;
+      this.atMesHasMore = res.hasMore && res.nextDate.length > 0;
       this.atMesNextDate = res.nextDate;
     } catch (error) {
+      if (this.disappeared || this.atMesSeq !== seq) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.CANCELLED) {
+        return;
+      }
       if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        this.atMesLoaded = false;
         this.atMesNeedLogin = true;
         this.atMesError = error.message;
-      } else if (!loadMore) {
+      } else if (loadMore) {
+        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '加载更多 @我 失败');
+      } else {
         this.atMesError = error instanceof ApiError ? error.message : '@我列表加载失败，请重试。';
       }
     } finally {
-      this.atMesLoading = false;
-      this.atMesRefreshing = false;
-      this.atMesLoadingMore = false;
+      if (!this.disappeared && this.atMesSeq === seq) {
+        this.atMesFetching = false;
+        this.atMesLoading = false;
+        this.atMesRefreshing = false;
+        this.atMesLoadingMore = false;
+      }
     }
   }
 
   private async loadRateNotices(loadMore: boolean, fromPull: boolean = false): Promise<void> {
     if (loadMore) {
-      if (this.rateLoadingMore || !this.rateHasMore || this.rateNextDate.length === 0) {
+      if (this.rateFetching || this.rateLoadingMore || !this.rateHasMore || this.rateNextDate.length === 0) {
         return;
       }
       this.rateLoadingMore = true;
     } else {
+      if (this.rateFetching && !fromPull) {
+        return;
+      }
       if (!fromPull) {
         this.rateLoading = true;
       }
@@ -306,15 +498,31 @@ export struct NotificationsPage {
       this.rateNeedLogin = false;
     }
 
+    const seq = this.rateSeq + 1;
+    this.rateSeq = seq;
+    this.rateFetching = true;
     try {
-      const res = await LkongApi.getInstance().getRateNotices(loadMore ? this.rateNextDate : '');
+      const res = await LkongApi.getInstance().getRateNotices(
+        loadMore ? this.rateNextDate : '',
+        () => !this.disappeared && this.rateSeq === seq
+      );
+      if (this.disappeared || this.rateSeq !== seq) {
+        return;
+      }
       if (loadMore) {
+        const seen = new Set<string>();
         const merged: RateNoticeItem[] = [];
         for (const item of this.rateNotices) {
           merged.push(item);
+          const k = item.rid.length > 0 ? item.rid : `${item.tid}_${item.pid}_${item.userId}_${item.dateline}`;
+          seen.add(k);
         }
         for (const item of res.items) {
-          merged.push(item);
+          const k = item.rid.length > 0 ? item.rid : `${item.tid}_${item.pid}_${item.userId}_${item.dateline}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            merged.push(item);
+          }
         }
         this.rateNotices = merged;
       } else {
@@ -322,29 +530,44 @@ export struct NotificationsPage {
         this.rateLoaded = true;
         this.loadCounts();
       }
-      this.rateHasMore = res.hasMore;
+      this.rateHasMore = res.hasMore && res.nextDate.length > 0;
       this.rateNextDate = res.nextDate;
     } catch (error) {
+      if (this.disappeared || this.rateSeq !== seq) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.CANCELLED) {
+        return;
+      }
       if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        this.rateLoaded = false;
         this.rateNeedLogin = true;
         this.rateError = error.message;
-      } else if (!loadMore) {
+      } else if (loadMore) {
+        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '加载更多评分失败');
+      } else {
         this.rateError = error instanceof ApiError ? error.message : '评分通知加载失败，请重试。';
       }
     } finally {
-      this.rateLoading = false;
-      this.rateRefreshing = false;
-      this.rateLoadingMore = false;
+      if (!this.disappeared && this.rateSeq === seq) {
+        this.rateFetching = false;
+        this.rateLoading = false;
+        this.rateRefreshing = false;
+        this.rateLoadingMore = false;
+      }
     }
   }
 
   private async loadFansNotices(loadMore: boolean, fromPull: boolean = false): Promise<void> {
     if (loadMore) {
-      if (this.fansLoadingMore || !this.fansHasMore || this.fansNextDate.length === 0) {
+      if (this.fansFetching || this.fansLoadingMore || !this.fansHasMore || this.fansNextDate.length === 0) {
         return;
       }
       this.fansLoadingMore = true;
     } else {
+      if (this.fansFetching && !fromPull) {
+        return;
+      }
       if (!fromPull) {
         this.fansLoading = true;
       }
@@ -352,15 +575,29 @@ export struct NotificationsPage {
       this.fansNeedLogin = false;
     }
 
+    const seq = this.fansSeq + 1;
+    this.fansSeq = seq;
+    this.fansFetching = true;
     try {
-      const res = await LkongApi.getInstance().getFansNotices(loadMore ? this.fansNextDate : '');
+      const res = await LkongApi.getInstance().getFansNotices(
+        loadMore ? this.fansNextDate : '',
+        () => !this.disappeared && this.fansSeq === seq
+      );
+      if (this.disappeared || this.fansSeq !== seq) {
+        return;
+      }
       if (loadMore) {
+        const seen = new Set<number>();
         const merged: FanNoticeItem[] = [];
         for (const item of this.fansNotices) {
           merged.push(item);
+          seen.add(item.uid);
         }
         for (const item of res.items) {
-          merged.push(item);
+          if (!seen.has(item.uid)) {
+            seen.add(item.uid);
+            merged.push(item);
+          }
         }
         this.fansNotices = merged;
       } else {
@@ -368,29 +605,44 @@ export struct NotificationsPage {
         this.fansLoaded = true;
         this.loadCounts();
       }
-      this.fansHasMore = res.hasMore;
+      this.fansHasMore = res.hasMore && res.nextDate.length > 0;
       this.fansNextDate = res.nextDate;
     } catch (error) {
+      if (this.disappeared || this.fansSeq !== seq) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.CANCELLED) {
+        return;
+      }
       if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        this.fansLoaded = false;
         this.fansNeedLogin = true;
         this.fansError = error.message;
-      } else if (!loadMore) {
+      } else if (loadMore) {
+        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '加载更多粉丝失败');
+      } else {
         this.fansError = error instanceof ApiError ? error.message : '粉丝列表加载失败，请重试。';
       }
     } finally {
-      this.fansLoading = false;
-      this.fansRefreshing = false;
-      this.fansLoadingMore = false;
+      if (!this.disappeared && this.fansSeq === seq) {
+        this.fansFetching = false;
+        this.fansLoading = false;
+        this.fansRefreshing = false;
+        this.fansLoadingMore = false;
+      }
     }
   }
 
   private async loadPmConversations(loadMore: boolean, fromPull: boolean = false): Promise<void> {
     if (loadMore) {
-      if (this.pmLoadingMore || !this.pmHasMore || this.pmNextDate.length === 0) {
+      if (this.pmFetching || this.pmLoadingMore || !this.pmHasMore || this.pmNextDate.length === 0) {
         return;
       }
       this.pmLoadingMore = true;
     } else {
+      if (this.pmFetching && !fromPull) {
+        return;
+      }
       if (!fromPull) {
         this.pmLoading = true;
       }
@@ -398,8 +650,17 @@ export struct NotificationsPage {
       this.pmNeedLogin = false;
     }
 
+    const seq = this.pmSeq + 1;
+    this.pmSeq = seq;
+    this.pmFetching = true;
     try {
-      const res = await LkongApi.getInstance().getPmConversations(loadMore ? this.pmNextDate : '');
+      const res = await LkongApi.getInstance().getPmConversations(
+        loadMore ? this.pmNextDate : '',
+        () => !this.disappeared && this.pmSeq === seq
+      );
+      if (this.disappeared || this.pmSeq !== seq) {
+        return;
+      }
       if (loadMore) {
         const seen = new Set<number>();
         const merged: PmConversationItem[] = [];
@@ -422,16 +683,28 @@ export struct NotificationsPage {
       this.pmHasMore = res.hasMore && res.nextDate.length > 0;
       this.pmNextDate = res.nextDate;
     } catch (error) {
+      if (this.disappeared || this.pmSeq !== seq) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.CANCELLED) {
+        return;
+      }
       if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        this.pmLoaded = false;
         this.pmNeedLogin = true;
         this.pmError = error.message;
-      } else if (!loadMore) {
+      } else if (loadMore) {
+        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '加载更多私信失败');
+      } else {
         this.pmError = error instanceof ApiError ? error.message : '私信会话列表加载失败，请重试。';
       }
     } finally {
-      this.pmLoading = false;
-      this.pmRefreshing = false;
-      this.pmLoadingMore = false;
+      if (!this.disappeared && this.pmSeq === seq) {
+        this.pmFetching = false;
+        this.pmLoading = false;
+        this.pmRefreshing = false;
+        this.pmLoadingMore = false;
+      }
     }
   }
 
@@ -443,6 +716,9 @@ export struct NotificationsPage {
     this.followingUid = fan.uid;
     try {
       const ok = await LkongApi.getInstance().followUser(fan.uid, nextFollow);
+      if (this.disappeared) {
+        return;
+      }
       if (ok) {
         const nextList: FanNoticeItem[] = [];
         for (const item of this.fansNotices) {
@@ -465,10 +741,20 @@ export struct NotificationsPage {
         showToast(this.getUIContext(), '操作未生效，请重试');
       }
     } catch (error) {
-      const msg = error instanceof ApiError ? error.message : '操作失败，请稍后重试。';
-      showToast(this.getUIContext(), msg);
+      if (this.disappeared) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        showToast(this.getUIContext(), error.message);
+        this.goLogin();
+      } else {
+        const msg = error instanceof ApiError ? error.message : '操作失败，请稍后重试。';
+        showToast(this.getUIContext(), msg);
+      }
     } finally {
-      this.followingUid = 0;
+      if (!this.disappeared) {
+        this.followingUid = 0;
+      }
     }
   }
 
@@ -480,6 +766,9 @@ export struct NotificationsPage {
     this.deletingPm = true;
     try {
       const ok = await LkongApi.getInstance().deletePmConversation(target.uid);
+      if (this.disappeared) {
+        return;
+      }
       if (ok) {
         const remaining: PmConversationItem[] = [];
         for (const item of this.pmConversations) {
@@ -495,10 +784,21 @@ export struct NotificationsPage {
         showToast(this.getUIContext(), '删除未生效，请重试');
       }
     } catch (error) {
-      const msg = error instanceof ApiError ? error.message : '删除失败，请稍后重试。';
-      showToast(this.getUIContext(), msg);
+      if (this.disappeared) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        this.deletePmTarget = null;
+        showToast(this.getUIContext(), error.message);
+        this.goLogin();
+      } else {
+        const msg = error instanceof ApiError ? error.message : '删除失败，请稍后重试。';
+        showToast(this.getUIContext(), msg);
+      }
     } finally {
-      this.deletingPm = false;
+      if (!this.disappeared) {
+        this.deletingPm = false;
+      }
     }
   }
 
@@ -508,6 +808,7 @@ export struct NotificationsPage {
 
   private openThread(tid: number, title: string, pid: string): void {
     if (tid <= 0) {
+      showToast(this.getUIContext(), '原帖可能已删除或不可访问');
       return;
     }
     const params: ThreadRouteParams = {
@@ -516,6 +817,39 @@ export struct NotificationsPage {
       pid: pid
     };
     AppNavigator.getInstance().push(Routes.THREAD, params);
+  }
+
+  private openBookDetail(bid: number, title: string): void {
+    if (bid <= 0) {
+      return;
+    }
+    const params: BookDetailRouteParams = {
+      bid: bid,
+      title: title
+    };
+    AppNavigator.getInstance().push(Routes.BOOK_DETAIL, params);
+  }
+
+  private handleNoticeTap(item: NoticeItem): void {
+    if (item.action === 'note' || item.tid <= 0) {
+      if (item.fullContent.length > 0 || item.summary.length > 0) {
+        this.detailNotice = item;
+      } else {
+        showToast(this.getUIContext(), '该条通知暂无可查看详情');
+      }
+      return;
+    }
+    this.openThread(item.tid, item.title, item.pid);
+  }
+
+  private handleAtMeTap(item: AtMeItem): void {
+    if (item.tid > 0) {
+      this.openThread(item.tid, item.title, item.pid);
+    } else if (item.bookBid > 0) {
+      this.openBookDetail(item.bookBid, item.bookTitle.length > 0 ? item.bookTitle : item.title);
+    } else {
+      showToast(this.getUIContext(), '原帖可能已删除或暂不可访问');
+    }
   }
 
   private openUserProfile(uid: number, name: string): void {
@@ -541,10 +875,9 @@ export struct NotificationsPage {
   @Builder
   private renderTabBtn(index: number, label: string) {
     Button(this.tabTitle(index, label))
-      .fontSize(11)
+      .fontSize(12)
       .height(32)
-      .padding({ left: 6, right: 6 })
-      .layoutWeight(1)
+      .padding({ left: 12, right: 12 })
       .backgroundColor(
         this.activeTab === index ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
       )
@@ -626,7 +959,7 @@ export struct NotificationsPage {
           message: this.noticesError,
           actionText: '重试',
           onAction: () => {
-            this.loadNotices(false);
+            this.loadNotices(false, false);
           }
         })
       }
@@ -684,11 +1017,20 @@ export struct NotificationsPage {
                   .width('100%')
                 }
 
-                if (item.dateline.length > 0) {
-                  Text(formatTime(item.dateline))
-                    .fontSize(11)
-                    .fontColor(getTheme(this.isDark).textMuted)
+                Row() {
+                  if (item.dateline.length > 0) {
+                    Text(formatTime(item.dateline))
+                      .fontSize(11)
+                      .fontColor(getTheme(this.isDark).textMuted)
+                  }
+                  Blank()
+                  if (item.action === 'note' || item.tid <= 0) {
+                    Text('查看全文')
+                      .fontSize(11)
+                      .fontColor(getTheme(this.isDark).accent)
+                  }
                 }
+                .width('100%')
               }
               .width('100%')
               .padding(14)
@@ -696,9 +1038,7 @@ export struct NotificationsPage {
               .borderRadius(12)
               .alignItems(HorizontalAlign.Start)
               .onClick(() => {
-                if (item.tid > 0) {
-                  this.openThread(item.tid, item.title, item.pid);
-                }
+                this.handleNoticeTap(item);
               })
             }
           }, (item: NoticeItem, index: number) => `${this.isDark ? 'd' : 'l'}_n_${item.id}_${index}`)
@@ -711,6 +1051,9 @@ export struct NotificationsPage {
         .height('100%')
         .padding({ left: 16, right: 16, bottom: 12 })
         .scrollBar(BarState.Auto)
+        .onReachEnd(() => {
+          this.loadNotices(true);
+        })
       }
       .layoutWeight(1)
       .onRefreshing(() => {
@@ -732,7 +1075,7 @@ export struct NotificationsPage {
           message: this.atMesError,
           actionText: '重试',
           onAction: () => {
-            this.loadAtMes(false);
+            this.loadAtMes(false, false);
           }
         })
       }
@@ -754,15 +1097,28 @@ export struct NotificationsPage {
             ListItem() {
               Column({ space: 6 }) {
                 Row({ space: 8 }) {
+                  NotifyAvatar({
+                    avatarUrl: item.authorAvatarUrl,
+                    labelName: item.authorName,
+                    sizeVp: 30
+                  })
+                    .onClick(() => {
+                      this.openUserProfile(item.authorId, item.authorName);
+                    })
+
                   Text(item.authorName.length > 0 ? item.authorName : '匿名用户')
                     .fontSize(13)
                     .fontWeight(FontWeight.Medium)
                     .fontColor(
                       item.authorId > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textPrimary
                     )
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .constraintSize({ maxWidth: 110 })
                     .onClick(() => {
                       this.openUserProfile(item.authorId, item.authorName);
                     })
+
                   if (item.forumName.length > 0) {
                     Text(item.forumName)
                       .fontSize(11)
@@ -770,6 +1126,7 @@ export struct NotificationsPage {
                       .backgroundColor(getTheme(this.isDark).surfaceMuted)
                       .borderRadius(4)
                       .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                      .maxLines(1)
                   }
                   Blank()
                   Text(formatTime(item.dateline))
@@ -804,7 +1161,7 @@ export struct NotificationsPage {
               .borderRadius(12)
               .alignItems(HorizontalAlign.Start)
               .onClick(() => {
-                this.openThread(item.tid, item.title, item.pid);
+                this.handleAtMeTap(item);
               })
             }
           }, (item: AtMeItem, index: number) => `${this.isDark ? 'd' : 'l'}_at_${item.pid}_${index}`)
@@ -817,6 +1174,9 @@ export struct NotificationsPage {
         .height('100%')
         .padding({ left: 16, right: 16, bottom: 12 })
         .scrollBar(BarState.Auto)
+        .onReachEnd(() => {
+          this.loadAtMes(true);
+        })
       }
       .layoutWeight(1)
       .onRefreshing(() => {
@@ -838,7 +1198,7 @@ export struct NotificationsPage {
           message: this.rateError,
           actionText: '重试',
           onAction: () => {
-            this.loadRateNotices(false);
+            this.loadRateNotices(false, false);
           }
         })
       }
@@ -921,6 +1281,9 @@ export struct NotificationsPage {
         .height('100%')
         .padding({ left: 16, right: 16, bottom: 12 })
         .scrollBar(BarState.Auto)
+        .onReachEnd(() => {
+          this.loadRateNotices(true);
+        })
       }
       .layoutWeight(1)
       .onRefreshing(() => {
@@ -942,7 +1305,7 @@ export struct NotificationsPage {
           message: this.fansError,
           actionText: '重试',
           onAction: () => {
-            this.loadFansNotices(false);
+            this.loadFansNotices(false, false);
           }
         })
       }
@@ -963,29 +1326,19 @@ export struct NotificationsPage {
           ForEach(this.fansNotices, (item: FanNoticeItem, index: number) => {
             ListItem() {
               Row({ space: 10 }) {
-                if (item.avatarUrl.length > 0) {
-                  Image(item.avatarUrl)
-                    .width(42)
-                    .height(42)
-                    .borderRadius(21)
-                    .objectFit(ImageFit.Cover)
-                } else {
-                  Text(safeAvatarInitial(item.name))
-                    .width(42)
-                    .height(42)
-                    .borderRadius(21)
-                    .backgroundColor(getTheme(this.isDark).accentBg)
-                    .fontColor(getTheme(this.isDark).accent)
-                    .fontSize(17)
-                    .fontWeight(FontWeight.Medium)
-                    .textAlign(TextAlign.Center)
-                }
+                NotifyAvatar({
+                  avatarUrl: item.avatarUrl,
+                  labelName: item.name,
+                  sizeVp: 42
+                })
 
                 Column({ space: 3 }) {
                   Text(item.name)
                     .fontSize(15)
                     .fontWeight(FontWeight.Medium)
                     .fontColor(getTheme(this.isDark).textPrimary)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
                   if (item.verifyInfo.length > 0) {
                     Text(item.verifyInfo)
                       .fontSize(12)
@@ -1037,6 +1390,9 @@ export struct NotificationsPage {
         .height('100%')
         .padding({ left: 16, right: 16, bottom: 12 })
         .scrollBar(BarState.Auto)
+        .onReachEnd(() => {
+          this.loadFansNotices(true);
+        })
       }
       .layoutWeight(1)
       .onRefreshing(() => {
@@ -1058,7 +1414,7 @@ export struct NotificationsPage {
           message: this.pmError,
           actionText: '重试',
           onAction: () => {
-            this.loadPmConversations(false);
+            this.loadPmConversations(false, false);
           }
         })
       }
@@ -1079,23 +1435,11 @@ export struct NotificationsPage {
           ForEach(this.pmConversations, (item: PmConversationItem, index: number) => {
             ListItem() {
               Row({ space: 10 }) {
-                if (item.avatarUrl.length > 0) {
-                  Image(item.avatarUrl)
-                    .width(44)
-                    .height(44)
-                    .borderRadius(22)
-                    .objectFit(ImageFit.Cover)
-                } else {
-                  Text(safeAvatarInitial(item.name))
-                    .width(44)
-                    .height(44)
-                    .borderRadius(22)
-                    .backgroundColor(getTheme(this.isDark).accentBg)
-                    .fontColor(getTheme(this.isDark).accent)
-                    .fontSize(17)
-                    .fontWeight(FontWeight.Medium)
-                    .textAlign(TextAlign.Center)
-                }
+                NotifyAvatar({
+                  avatarUrl: item.avatarUrl,
+                  labelName: item.name,
+                  sizeVp: 44
+                })
 
                 Column({ space: 4 }) {
                   Row({ space: 6 }) {
@@ -1134,7 +1478,7 @@ export struct NotificationsPage {
 
                     Button('删除')
                       .fontSize(11)
-                      .height(24)
+                      .height(26)
                       .backgroundColor(getTheme(this.isDark).dangerBg)
                       .fontColor(getTheme(this.isDark).dangerText)
                       .onClick(() => {
@@ -1166,6 +1510,9 @@ export struct NotificationsPage {
         .height('100%')
         .padding({ left: 16, right: 16, bottom: 12 })
         .scrollBar(BarState.Auto)
+        .onReachEnd(() => {
+          this.loadPmConversations(true);
+        })
       }
       .layoutWeight(1)
       .onRefreshing(() => {
@@ -1198,21 +1545,26 @@ export struct NotificationsPage {
               .backgroundColor(getTheme(this.isDark).accentBg)
               .fontColor(getTheme(this.isDark).accent)
               .onClick(() => {
-                this.refreshCurrentTab();
+                this.refreshCurrentTab(false);
               })
           }
           .width('100%')
           .padding({ left: 16, right: 16, top: 12, bottom: 10 })
 
-          Row({ space: 5 }) {
-            this.renderTabBtn(0, '通知')
-            this.renderTabBtn(1, '@我')
-            this.renderTabBtn(2, '评分')
-            this.renderTabBtn(3, '粉丝')
-            this.renderTabBtn(4, '私信')
+          Scroll() {
+            Row({ space: 6 }) {
+              this.renderTabBtn(0, '通知')
+              this.renderTabBtn(1, '@我')
+              this.renderTabBtn(2, '评分')
+              this.renderTabBtn(3, '粉丝')
+              this.renderTabBtn(4, '私信')
+            }
+            .padding({ left: 16, right: 16 })
           }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
           .width('100%')
-          .padding({ left: 16, right: 16, bottom: 10 })
+          .padding({ bottom: 10 })
 
           Tabs({ barPosition: BarPosition.Start, index: 0, controller: this.tabsController }) {
             TabContent() {
@@ -1259,9 +1611,6 @@ export struct NotificationsPage {
           .scrollable(true)
           .animationDuration(220)
           .layoutWeight(1)
-          .onAnimationStart((_index: number, targetIndex: number) => {
-            this.applyTabChange(targetIndex);
-          })
           .onChange((index: number) => {
             this.applyTabChange(index);
           })
@@ -1269,6 +1618,81 @@ export struct NotificationsPage {
         .width('100%')
         .height('100%')
         .backgroundColor(getTheme(this.isDark).pageBg)
+
+        if (this.detailNotice !== null) {
+          Column() {
+            Column({ space: 12 }) {
+              Text('系统与版务通知')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(getTheme(this.isDark).textPrimary)
+
+              if (this.detailNotice.dateline.length > 0) {
+                Text(formatTime(this.detailNotice.dateline))
+                  .fontSize(11)
+                  .fontColor(getTheme(this.isDark).textMuted)
+              }
+
+              Scroll() {
+                Text(
+                  this.detailNotice.fullContent.length > 0
+                    ? this.detailNotice.fullContent
+                    : this.detailNotice.summary
+                )
+                  .fontSize(14)
+                  .lineHeight(22)
+                  .fontColor(getTheme(this.isDark).textPrimary)
+                  .copyOption(CopyOptions.LocalDevice)
+                  .width('100%')
+              }
+              .width('100%')
+              .constraintSize({ maxHeight: 280 })
+
+              Row({ space: 10 }) {
+                if (this.detailNotice.tid > 0) {
+                  Button('前往相关帖子')
+                    .fontSize(13)
+                    .height(36)
+                    .layoutWeight(1)
+                    .backgroundColor(getTheme(this.isDark).accentBg)
+                    .fontColor(getTheme(this.isDark).accent)
+                    .onClick(() => {
+                      const target = this.detailNotice;
+                      this.detailNotice = null;
+                      if (target !== null) {
+                        this.openThread(target.tid, target.title, target.pid);
+                      }
+                    })
+                }
+                Button('关闭')
+                  .fontSize(13)
+                  .height(36)
+                  .layoutWeight(1)
+                  .backgroundColor(getTheme(this.isDark).accentSolid)
+                  .fontColor(Color.White)
+                  .onClick(() => {
+                    this.detailNotice = null;
+                  })
+              }
+              .width('100%')
+            }
+            .width('86%')
+            .constraintSize({ maxWidth: 420 })
+            .padding(16)
+            .backgroundColor(getTheme(this.isDark).cardBg)
+            .borderRadius(14)
+            .alignItems(HorizontalAlign.Start)
+            .onClick(() => {
+            })
+          }
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#80000000')
+          .justifyContent(FlexAlign.Center)
+          .onClick(() => {
+            this.detailNotice = null;
+          })
+        }
 
         if (this.deletePmTarget !== null) {
           Column() {
@@ -1289,8 +1713,11 @@ export struct NotificationsPage {
                   .layoutWeight(1)
                   .backgroundColor(getTheme(this.isDark).surfaceMuted)
                   .fontColor(getTheme(this.isDark).textSecondary)
+                  .enabled(!this.deletingPm)
                   .onClick(() => {
-                    this.deletePmTarget = null;
+                    if (!this.deletingPm) {
+                      this.deletePmTarget = null;
+                    }
                   })
                 Button(this.deletingPm ? '删除中...' : '确认删除')
                   .fontSize(13)
@@ -1306,6 +1733,7 @@ export struct NotificationsPage {
               .width('100%')
             }
             .width('84%')
+            .constraintSize({ maxWidth: 400 })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
@@ -1318,7 +1746,9 @@ export struct NotificationsPage {
           .backgroundColor('#80000000')
           .justifyContent(FlexAlign.Center)
           .onClick(() => {
-            this.deletePmTarget = null;
+            if (!this.deletingPm) {
+              this.deletePmTarget = null;
+            }
           })
         }
       }
@@ -1333,19 +1763,25 @@ export struct NotificationsPage {
       const pmDirty = AppStorage.get<boolean>(KEY_PM_LIST_DIRTY);
       if (pmDirty === true) {
         AppStorage.setOrCreate(KEY_PM_LIST_DIRTY, false);
-        this.loadCounts();
         if (this.activeTab === 4 || this.pmLoaded) {
-          this.loadPmConversations(false);
+          this.loadPmConversations(false, true);
+        } else {
+          this.loadCounts();
         }
-        return;
       }
       if (this.currentNeedLogin()) {
-        this.refreshCurrentTab();
+        this.refreshCurrentTab(false);
       }
     })
     .onBackPressed(() => {
+      if (this.detailNotice !== null) {
+        this.detailNotice = null;
+        return true;
+      }
       if (this.deletePmTarget !== null) {
-        this.deletePmTarget = null;
+        if (!this.deletingPm) {
+          this.deletePmTarget = null;
+        }
         return true;
       }
       return false;

@@ -131,10 +131,10 @@ export function fontSizeLabel(size: number): string {
   if (size <= FontSizePreset.SMALL) {
     return '小';
   }
-  if (size === FontSizePreset.STANDARD) {
+  if (size <= FontSizePreset.STANDARD) {
     return '标准';
   }
-  if (size === FontSizePreset.LARGE) {
+  if (size <= FontSizePreset.LARGE) {
     return '大';
   }
   return '特大';

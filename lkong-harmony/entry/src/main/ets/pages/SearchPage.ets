@@ -1,6 +1,7 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import {
   ApiError,
+  BookSummary,
   ErrorKind,
   HighlightSegment,
   SearchForumItem,
@@ -8,19 +9,22 @@ import {
   SearchUserItem
 } from '../model/Models';
 import { LkongApi } from '../network/LkongApi';
+import { BlocklistPrefs } from '../store/BlocklistPrefs';
 import { CookieStore } from '../store/CookieStore';
 import { DisplayPrefs } from '../store/DisplayPrefs';
 import { ForumOrderPrefs } from '../store/ForumOrderPrefs';
 import { StateView } from '../components/StateView';
+import { KEY_BLOCKLIST_SEQ, KEY_USER_FOLLOW_SEQ } from '../utils/AppConfig';
 import {
   AppNavigator,
+  BookDetailRouteParams,
   ForumRouteParams,
   Routes,
   ThreadRouteParams,
   UserProfileRouteParams
 } from '../utils/AppRouter';
 import { safeAvatarInitial, splitHighlightText } from '../utils/AvatarUtils';
-import { formatTime } from '../utils/TimeUtils';
+import { formatTime, formatWordCount } from '../utils/TimeUtils';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
 import { getHostContext, showToast } from '../utils/UiUtils';
 
@@ -28,6 +32,7 @@ class SearchTabType {
   static readonly THREAD: string = 'thread';
   static readonly FORUM: string = 'forum';
   static readonly USER: string = 'user';
+  static readonly BOOK: string = 'book';
 }
 
 interface SortOption {
@@ -43,11 +48,15 @@ const SORT_OPTIONS: SortOption[] = [
 
 @Component
 struct SearchAvatar {
-  @Prop avatarUrl: string = '';
+  @Prop @Watch('onAvatarChange') avatarUrl: string = '';
   @Prop labelName: string = '';
   @Prop isCircle: boolean = false;
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
   @State failed: boolean = false;
+
+  onAvatarChange(): void {
+    this.failed = false;
+  }
 
   build() {
     if (this.avatarUrl.length > 0 && !this.failed) {
@@ -74,7 +83,8 @@ struct SearchAvatar {
 }
 
 /**
- * 综合搜索页：支持搜索帖子（含排序与游标加载更多）、版块与用户，并保留最近搜索历史。
+ * 综合搜索页：支持搜索帖子（含排序、游标自动分页与屏蔽过滤）、版块（直达关注）、用户（直达关注）与书籍，
+ * 并支持搜索历史单条删除与一键清空。
  */
 @Component
 export struct SearchPage {
@@ -92,13 +102,42 @@ export struct SearchPage {
   @State hasMore: boolean = false;
   @State forumResults: SearchForumItem[] = [];
   @State userResults: SearchUserItem[] = [];
+  @State bookResults: BookSummary[] = [];
   @State history: string[] = [];
+  @State togglingForumFid: number = 0;
+  @State togglingUserUid: number = 0;
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
+  @StorageProp(KEY_BLOCKLIST_SEQ) @Watch('onBlocklistChange') blocklistSeq: number = 0;
+
+  private rawThreadResults: SearchThreadItem[] = [];
   private bootstrapped: boolean = false;
+  private disappeared: boolean = false;
+  private requestSeq: number = 0;
 
   aboutToAppear(): void {
     this.bootstrap();
+  }
+
+  aboutToDisappear(): void {
+    this.disappeared = true;
+  }
+
+  onBlocklistChange(): void {
+    if (this.rawThreadResults.length > 0) {
+      this.threadResults = this.filterThreads(this.rawThreadResults);
+    }
+  }
+
+  private filterThreads(items: SearchThreadItem[]): SearchThreadItem[] {
+    const prefs = BlocklistPrefs.getInstance();
+    const visible: SearchThreadItem[] = [];
+    for (const item of items) {
+      if (!prefs.isThreadBlocked(item.authorId, item.plainTitle)) {
+        visible.push(item);
+      }
+    }
+    return visible;
   }
 
   private async bootstrap(): Promise<void> {
@@ -106,6 +145,10 @@ export struct SearchPage {
     await CookieStore.getInstance().ensureInit(ctx);
     await DisplayPrefs.getInstance().ensureInit(ctx);
     await ForumOrderPrefs.getInstance().ensureInit(ctx);
+    await BlocklistPrefs.getInstance().ensureInit(ctx);
+    if (this.disappeared) {
+      return;
+    }
     this.history = ForumOrderPrefs.getInstance().getSearchHistory();
     this.bootstrapped = true;
   }
@@ -116,7 +159,7 @@ export struct SearchPage {
     }
     this.searchType = nextType;
     if (this.submittedKeyword.length > 0) {
-      this.executeSearch(this.submittedKeyword);
+      this.executeSearch(this.submittedKeyword, false);
     }
   }
 
@@ -126,7 +169,7 @@ export struct SearchPage {
     }
     this.sort = nextSort;
     if (this.searchType === SearchTabType.THREAD && this.submittedKeyword.length > 0) {
-      this.executeSearch(this.submittedKeyword);
+      this.executeSearch(this.submittedKeyword, false);
     }
   }
 
@@ -136,14 +179,30 @@ export struct SearchPage {
       showToast(this.getUIContext(), '请输入搜索关键词');
       return;
     }
-    this.executeSearch(trimmed);
+    this.executeSearch(trimmed, true);
   }
 
-  private async executeSearch(rawKeyword: string): Promise<void> {
+  private clearKeywordInput(): void {
+    this.requestSeq = this.requestSeq + 1;
+    this.keyword = '';
+    this.submittedKeyword = '';
+    this.hasSearched = false;
+    this.loading = false;
+    this.loadingMore = false;
+    this.errorMessage = '';
+    this.needLogin = false;
+  }
+
+  private async executeSearch(rawKeyword: string, recordHistory: boolean): Promise<void> {
     const text = rawKeyword.trim();
     if (text.length === 0) {
       return;
     }
+    const seq = this.requestSeq + 1;
+    this.requestSeq = seq;
+    const activeType = this.searchType;
+    const activeSort = this.sort;
+
     this.keyword = text;
     this.submittedKeyword = text;
     this.hasSearched = true;
@@ -152,21 +211,51 @@ export struct SearchPage {
     this.errorMessage = '';
     this.needLogin = false;
 
-    await ForumOrderPrefs.getInstance().addSearchHistory(text);
-    this.history = ForumOrderPrefs.getInstance().getSearchHistory();
+    const shouldContinue = (): boolean => !this.disappeared && this.requestSeq === seq;
 
     try {
-      if (this.searchType === SearchTabType.THREAD) {
-        const res = await LkongApi.getInstance().searchThreads(text, this.sort, '');
-        this.threadResults = res.threads;
+      if (activeType === SearchTabType.THREAD) {
+        const res = await LkongApi.getInstance().searchThreads(text, activeSort, '', shouldContinue);
+        if (!shouldContinue()) {
+          return;
+        }
+        this.rawThreadResults = res.threads;
+        this.threadResults = this.filterThreads(res.threads);
         this.searchAfter = res.searchAfter;
         this.hasMore = res.hasMore && res.searchAfter.length > 0;
-      } else if (this.searchType === SearchTabType.FORUM) {
-        this.forumResults = await LkongApi.getInstance().searchForums(text);
+      } else if (activeType === SearchTabType.FORUM) {
+        const forums = await LkongApi.getInstance().searchForums(text, shouldContinue);
+        if (!shouldContinue()) {
+          return;
+        }
+        this.forumResults = forums;
+      } else if (activeType === SearchTabType.USER) {
+        const users = await LkongApi.getInstance().searchUsers(text, shouldContinue);
+        if (!shouldContinue()) {
+          return;
+        }
+        this.userResults = users;
       } else {
-        this.userResults = await LkongApi.getInstance().searchUsers(text);
+        const books = await LkongApi.getInstance().searchBooks(text, shouldContinue);
+        if (!shouldContinue()) {
+          return;
+        }
+        this.bookResults = books;
+      }
+
+      if (recordHistory) {
+        await ForumOrderPrefs.getInstance().addSearchHistory(text);
+        if (!this.disappeared) {
+          this.history = ForumOrderPrefs.getInstance().getSearchHistory();
+        }
       }
     } catch (error) {
+      if (!shouldContinue()) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.CANCELLED) {
+        return;
+      }
       if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
         this.needLogin = true;
         this.errorMessage = error.message;
@@ -176,24 +265,38 @@ export struct SearchPage {
         this.errorMessage = '搜索失败，请稍后重试。';
       }
     } finally {
-      this.loading = false;
+      if (!this.disappeared && this.requestSeq === seq) {
+        this.loading = false;
+      }
     }
   }
 
   private async loadMoreThreads(): Promise<void> {
-    if (this.loading || this.loadingMore || !this.hasMore || this.searchAfter.length === 0) {
+    if (
+      this.searchType !== SearchTabType.THREAD ||
+      this.loading ||
+      this.loadingMore ||
+      !this.hasMore ||
+      this.searchAfter.length === 0
+    ) {
       return;
     }
+    const seqSnapshot = this.requestSeq;
     this.loadingMore = true;
+    const shouldContinue = (): boolean => !this.disappeared && this.requestSeq === seqSnapshot;
     try {
       const res = await LkongApi.getInstance().searchThreads(
         this.submittedKeyword,
         this.sort,
-        this.searchAfter
+        this.searchAfter,
+        shouldContinue
       );
+      if (!shouldContinue()) {
+        return;
+      }
       const seen = new Set<number>();
       const merged: SearchThreadItem[] = [];
-      for (const item of this.threadResults) {
+      for (const item of this.rawThreadResults) {
         merged.push(item);
         seen.add(item.tid);
       }
@@ -203,20 +306,149 @@ export struct SearchPage {
           seen.add(item.tid);
         }
       }
-      this.threadResults = merged;
+      this.rawThreadResults = merged;
+      this.threadResults = this.filterThreads(merged);
       this.searchAfter = res.searchAfter;
       this.hasMore = res.hasMore && res.searchAfter.length > 0;
     } catch (error) {
+      if (!shouldContinue()) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.CANCELLED) {
+        return;
+      }
       const message = error instanceof ApiError ? error.message : '加载更多失败，请稍后重试。';
       showToast(this.getUIContext(), message);
     } finally {
-      this.loadingMore = false;
+      if (!this.disappeared && this.requestSeq === seqSnapshot) {
+        this.loadingMore = false;
+      }
+    }
+  }
+
+  private async toggleForumFollow(forum: SearchForumItem): Promise<void> {
+    if (forum.fid <= 0 || this.togglingForumFid !== 0) {
+      return;
+    }
+    if (!CookieStore.getInstance().hasCookie()) {
+      showToast(this.getUIContext(), '请先登录后再关注版块');
+      this.goLogin();
+      return;
+    }
+    const nextFollow = !forum.isFollow;
+    this.togglingForumFid = forum.fid;
+    try {
+      const ok = await LkongApi.getInstance().followForum(forum.fid, nextFollow);
+      if (this.disappeared) {
+        return;
+      }
+      if (ok) {
+        const nextList: SearchForumItem[] = [];
+        for (const item of this.forumResults) {
+          if (item.fid === forum.fid) {
+            nextList.push({
+              fid: item.fid,
+              name: item.name,
+              avatarUrl: item.avatarUrl,
+              followers: Math.max(0, item.followers + (nextFollow ? 1 : -1)),
+              threads: item.threads,
+              isFollow: nextFollow
+            });
+          } else {
+            nextList.push(item);
+          }
+        }
+        this.forumResults = nextList;
+        showToast(this.getUIContext(), nextFollow ? `已关注「${forum.name}」` : `已取消关注「${forum.name}」`);
+      } else {
+        showToast(this.getUIContext(), '操作未生效，请重试');
+      }
+    } catch (error) {
+      if (this.disappeared) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        showToast(this.getUIContext(), error.message);
+        this.goLogin();
+      } else {
+        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '操作失败，请重试');
+      }
+    } finally {
+      if (!this.disappeared) {
+        this.togglingForumFid = 0;
+      }
+    }
+  }
+
+  private async toggleUserFollow(user: SearchUserItem): Promise<void> {
+    if (user.uid <= 0 || this.togglingUserUid !== 0) {
+      return;
+    }
+    if (!CookieStore.getInstance().hasCookie()) {
+      showToast(this.getUIContext(), '请先登录后再关注用户');
+      this.goLogin();
+      return;
+    }
+    const nextFollow = !user.isFollow;
+    this.togglingUserUid = user.uid;
+    try {
+      const ok = await LkongApi.getInstance().followUser(user.uid, nextFollow);
+      if (this.disappeared) {
+        return;
+      }
+      if (ok) {
+        const nextList: SearchUserItem[] = [];
+        for (const item of this.userResults) {
+          if (item.uid === user.uid) {
+            nextList.push({
+              uid: item.uid,
+              name: item.name,
+              avatarUrl: item.avatarUrl,
+              followers: Math.max(0, item.followers + (nextFollow ? 1 : -1)),
+              isFollow: nextFollow,
+              verifyInfo: item.verifyInfo,
+              verifyType: item.verifyType
+            });
+          } else {
+            nextList.push(item);
+          }
+        }
+        this.userResults = nextList;
+        const prevSeq = AppStorage.get<number>(KEY_USER_FOLLOW_SEQ);
+        AppStorage.setOrCreate(KEY_USER_FOLLOW_SEQ, (prevSeq === undefined ? 0 : prevSeq) + 1);
+        showToast(this.getUIContext(), nextFollow ? `已关注 ${user.name}` : `已取消关注 ${user.name}`);
+      } else {
+        showToast(this.getUIContext(), '操作未生效，请重试');
+      }
+    } catch (error) {
+      if (this.disappeared) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        showToast(this.getUIContext(), error.message);
+        this.goLogin();
+      } else {
+        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '操作失败，请重试');
+      }
+    } finally {
+      if (!this.disappeared) {
+        this.togglingUserUid = 0;
+      }
+    }
+  }
+
+  private async removeHistoryItem(item: string): Promise<void> {
+    await ForumOrderPrefs.getInstance().removeSearchHistoryItem(item);
+    if (!this.disappeared) {
+      this.history = ForumOrderPrefs.getInstance().getSearchHistory();
     }
   }
 
   private async clearHistory(): Promise<void> {
     await ForumOrderPrefs.getInstance().clearSearchHistory();
-    this.history = [];
+    if (!this.disappeared) {
+      this.history = [];
+    }
   }
 
   private goLogin(): void {
@@ -232,6 +464,9 @@ export struct SearchPage {
   }
 
   private openForum(fid: number, name: string): void {
+    if (fid <= 0) {
+      return;
+    }
     const params: ForumRouteParams = {
       fid: fid,
       name: name
@@ -250,6 +485,17 @@ export struct SearchPage {
     AppNavigator.getInstance().push(Routes.USER_PROFILE, params);
   }
 
+  private openBookDetail(book: BookSummary): void {
+    if (book.bid <= 0) {
+      return;
+    }
+    const params: BookDetailRouteParams = {
+      bid: book.bid,
+      title: book.title
+    };
+    AppNavigator.getInstance().push(Routes.BOOK_DETAIL, params);
+  }
+
   private isResultEmpty(): boolean {
     if (this.searchType === SearchTabType.THREAD) {
       return this.threadResults.length === 0;
@@ -257,7 +503,10 @@ export struct SearchPage {
     if (this.searchType === SearchTabType.FORUM) {
       return this.forumResults.length === 0;
     }
-    return this.userResults.length === 0;
+    if (this.searchType === SearchTabType.USER) {
+      return this.userResults.length === 0;
+    }
+    return this.bookResults.length === 0;
   }
 
   @Builder
@@ -294,359 +543,511 @@ export struct SearchPage {
               AppNavigator.getInstance().pop();
             })
 
-        TextInput({
-          placeholder: '搜索帖子、版块或用户',
-          text: this.keyword
-        })
-          .height(36)
-          .fontSize(14)
-          .fontColor(getTheme(this.isDark).textPrimary)
-          .placeholderColor(getTheme(this.isDark).textMuted)
-          .backgroundColor(getTheme(this.isDark).inputBg)
-          .enterKeyType(EnterKeyType.Search)
-          .layoutWeight(1)
-          .onChange((value: string) => {
-            this.keyword = value;
-            if (value.trim().length === 0) {
-              this.hasSearched = false;
-              this.errorMessage = '';
-              this.needLogin = false;
-            }
-          })
-          .onSubmit(() => {
-            this.submitKeyword();
-          })
-
-        Button('搜索')
-          .fontSize(12)
-          .height(34)
-          .backgroundColor(getTheme(this.isDark).accentSolid)
-          .fontColor(Color.White)
-          .onClick(() => {
-            this.submitKeyword();
-          })
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 12, bottom: 8 })
-
-      Row({ space: 8 }) {
-        this.renderTypeButton(SearchTabType.THREAD, '帖子')
-        this.renderTypeButton(SearchTabType.FORUM, '版块')
-        this.renderTypeButton(SearchTabType.USER, '用户')
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, bottom: 8 })
-
-      if (this.searchType === SearchTabType.THREAD) {
-        Row({ space: 8 }) {
-          Text('排序：')
-            .fontSize(12)
-            .fontColor(getTheme(this.isDark).textSecondary)
-          ForEach(SORT_OPTIONS, (opt: SortOption) => {
-            Button(opt.label)
-              .fontSize(12)
-              .height(28)
-              .backgroundColor(
-                this.sort === opt.value
-                  ? getTheme(this.isDark).accentBg
-                  : getTheme(this.isDark).surfaceMuted
-              )
-              .fontColor(
-                this.sort === opt.value
-                  ? getTheme(this.isDark).accent
-                  : getTheme(this.isDark).textSecondary
-              )
-              .onClick(() => {
-                this.switchSort(opt.value);
+          Stack({ alignContent: Alignment.End }) {
+            TextInput({
+              placeholder: '搜索帖子、版块、用户或书籍',
+              text: this.keyword
+            })
+              .height(36)
+              .padding({ left: 10, right: this.keyword.length > 0 ? 30 : 10 })
+              .fontSize(14)
+              .fontColor(getTheme(this.isDark).textPrimary)
+              .placeholderColor(getTheme(this.isDark).textMuted)
+              .backgroundColor(getTheme(this.isDark).inputBg)
+              .enterKeyType(EnterKeyType.Search)
+              .width('100%')
+              .onChange((value: string) => {
+                this.keyword = value;
+                if (value.trim().length === 0) {
+                  this.clearKeywordInput();
+                }
               })
-          }, (opt: SortOption) => `${this.isDark ? 'd' : 'l'}_${this.sort}_${opt.value}`)
+              .onSubmit(() => {
+                this.submitKeyword();
+              })
+
+            if (this.keyword.length > 0) {
+              Text('×')
+                .width(26)
+                .height(26)
+                .fontSize(15)
+                .textAlign(TextAlign.Center)
+                .fontColor(getTheme(this.isDark).textMuted)
+                .margin({ right: 4 })
+                .onClick(() => {
+                  this.clearKeywordInput();
+                })
+            }
+          }
+          .layoutWeight(1)
+
+          Button('搜索')
+            .fontSize(12)
+            .height(34)
+            .backgroundColor(getTheme(this.isDark).accentSolid)
+            .fontColor(Color.White)
+            .onClick(() => {
+              this.submitKeyword();
+            })
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 12, bottom: 8 })
+
+        Row({ space: 6 }) {
+          this.renderTypeButton(SearchTabType.THREAD, '帖子')
+          this.renderTypeButton(SearchTabType.FORUM, '版块')
+          this.renderTypeButton(SearchTabType.USER, '用户')
+          this.renderTypeButton(SearchTabType.BOOK, '书籍')
         }
         .width('100%')
         .padding({ left: 16, right: 16, bottom: 8 })
-      }
 
-      if (!this.hasSearched) {
-        Scroll() {
-          Column({ space: 12 }) {
-            Column({ space: 10 }) {
-              Row() {
-                Text('最近搜索')
-                  .fontSize(14)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(getTheme(this.isDark).textPrimary)
-                Blank()
-                if (this.history.length > 0) {
-                  Text('清空')
-                    .fontSize(12)
-                    .fontColor(getTheme(this.isDark).accent)
-                    .onClick(() => {
-                      this.clearHistory();
-                    })
-                }
-              }
-              .width('100%')
-
-              if (this.history.length === 0) {
-                Text('输入关键词开始检索龙空帖子、版块或坛友。')
-                  .fontSize(13)
-                  .fontColor(getTheme(this.isDark).textMuted)
-              } else {
-                Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
-                  ForEach(this.history, (item: string) => {
-                    Button(item)
-                      .fontSize(12)
-                      .height(30)
-                      .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                      .fontColor(getTheme(this.isDark).textPrimary)
-                      .onClick(() => {
-                        this.executeSearch(item);
-                      })
-                  }, (item: string) => `${this.isDark ? 'd' : 'l'}_hist_${item}`)
-                }
-                .width('100%')
-              }
-            }
-            .width('100%')
-            .padding(14)
-            .backgroundColor(getTheme(this.isDark).cardBg)
-            .borderRadius(12)
-            .alignItems(HorizontalAlign.Start)
+        if (this.searchType === SearchTabType.THREAD) {
+          Row({ space: 8 }) {
+            Text('排序：')
+              .fontSize(12)
+              .fontColor(getTheme(this.isDark).textSecondary)
+            ForEach(SORT_OPTIONS, (opt: SortOption) => {
+              Button(opt.label)
+                .fontSize(12)
+                .height(28)
+                .backgroundColor(
+                  this.sort === opt.value
+                    ? getTheme(this.isDark).accentBg
+                    : getTheme(this.isDark).surfaceMuted
+                )
+                .fontColor(
+                  this.sort === opt.value
+                    ? getTheme(this.isDark).accent
+                    : getTheme(this.isDark).textSecondary
+                )
+                .onClick(() => {
+                  this.switchSort(opt.value);
+                })
+            }, (opt: SortOption) => `${this.isDark ? 'd' : 'l'}_${this.sort}_${opt.value}`)
           }
-          .padding({ left: 16, right: 16, top: 4, bottom: 16 })
+          .width('100%')
+          .padding({ left: 16, right: 16, bottom: 8 })
         }
-        .layoutWeight(1)
-      } else if (this.loading) {
-        Column() {
-          LoadingProgress()
-            .width(40)
-            .height(40)
-            .color(getTheme(this.isDark).accent)
-          Text('正在搜索...')
-            .fontSize(13)
-            .fontColor(getTheme(this.isDark).textSecondary)
-            .margin({ top: 8 })
-        }
-        .layoutWeight(1)
-        .justifyContent(FlexAlign.Center)
-      } else if (this.needLogin) {
-        Column() {
-          StateView({
-            title: '需要登录',
-            message: '龙空搜索功能需要登录后使用，请先登录账号。',
-            actionText: '去登录',
-            onAction: () => {
-              this.goLogin();
-            }
-          })
-        }
-        .layoutWeight(1)
-        .justifyContent(FlexAlign.Center)
-      } else if (this.errorMessage.length > 0) {
-        Column() {
-          StateView({
-            title: '搜索失败',
-            message: this.errorMessage,
-            actionText: '重试',
-            onAction: () => {
-              this.executeSearch(this.submittedKeyword);
-            }
-          })
-        }
-        .layoutWeight(1)
-        .justifyContent(FlexAlign.Center)
-      } else if (this.isResultEmpty()) {
-        Column() {
-          StateView({
-            title: '未找到相关内容',
-            message: `没有找到与「${this.submittedKeyword}」匹配的记录，换个关键词试试。`
-          })
-        }
-        .layoutWeight(1)
-        .justifyContent(FlexAlign.Center)
-      } else if (this.searchType === SearchTabType.THREAD) {
-        List({ space: 10 }) {
-          ForEach(this.threadResults, (item: SearchThreadItem) => {
-            ListItem() {
-              Column({ space: 6 }) {
-                Text() {
-                  ForEach(splitHighlightText(item.rawTitle), (seg: HighlightSegment, sIdx: number) => {
-                    Span(seg.text)
-                      .fontSize(15)
-                      .fontWeight(seg.highlight ? FontWeight.Bold : FontWeight.Medium)
-                      .fontColor(
-                        seg.highlight
-                          ? getTheme(this.isDark).highlightText
-                          : getTheme(this.isDark).textPrimary
-                      )
-                  }, (seg: HighlightSegment, sIdx: number) =>
-                    `${this.isDark ? 'd' : 'l'}_${item.tid}_${sIdx}_${seg.highlight ? 'h' : 'n'}_${seg.text.length}`
-                  )
-                }
-                .width('100%')
-                .maxLines(2)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-                Row({ space: 8 }) {
-                  if (item.authorName.length > 0) {
-                    Text(item.authorName)
+        if (!this.hasSearched) {
+          Scroll() {
+            Column({ space: 12 }) {
+              Column({ space: 10 }) {
+                Row() {
+                  Text('最近搜索')
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(getTheme(this.isDark).textPrimary)
+                  Blank()
+                  if (this.history.length > 0) {
+                    Text('清空')
                       .fontSize(12)
-                      .fontColor(
-                        item.authorId > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary
-                      )
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .constraintSize({ maxWidth: 110 })
+                      .fontColor(getTheme(this.isDark).accent)
                       .onClick(() => {
-                        this.openUserProfile(item.authorId, item.authorName);
+                        this.clearHistory();
                       })
                   }
-                  if (item.forumName.length > 0) {
-                    Text(item.forumName)
-                      .fontSize(11)
-                      .fontColor(getTheme(this.isDark).textSecondary)
-                      .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                      .borderRadius(4)
-                      .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .constraintSize({ maxWidth: 90 })
-                  }
-                  Text(`回 ${item.replyCount}`)
-                    .fontSize(12)
-                    .fontColor(getTheme(this.isDark).textMuted)
-                  Text(`阅 ${item.viewCount}`)
-                    .fontSize(12)
-                    .fontColor(getTheme(this.isDark).textMuted)
-                  Blank()
-                  Text(formatTime(item.dateline))
-                    .fontSize(12)
-                    .fontColor(getTheme(this.isDark).textMuted)
                 }
                 .width('100%')
+
+                if (this.history.length === 0) {
+                  Text('输入关键词开始检索龙空帖子、版块、坛友或网文书籍。')
+                    .fontSize(13)
+                    .fontColor(getTheme(this.isDark).textMuted)
+                } else {
+                  Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
+                    ForEach(this.history, (item: string) => {
+                      Row({ space: 4 }) {
+                        Text(item)
+                          .fontSize(12)
+                          .fontColor(getTheme(this.isDark).textPrimary)
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .constraintSize({ maxWidth: 160 })
+                          .onClick(() => {
+                            this.executeSearch(item, true);
+                          })
+                        Text('×')
+                          .fontSize(13)
+                          .fontColor(getTheme(this.isDark).textMuted)
+                          .padding({ left: 4, right: 2 })
+                          .onClick(() => {
+                            this.removeHistoryItem(item);
+                          })
+                      }
+                      .height(30)
+                      .padding({ left: 10, right: 8 })
+                      .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                      .borderRadius(15)
+                      .alignItems(VerticalAlign.Center)
+                    }, (item: string) => `${this.isDark ? 'd' : 'l'}_hist_${item}`)
+                  }
+                  .width('100%')
+                }
               }
               .width('100%')
               .padding(14)
               .backgroundColor(getTheme(this.isDark).cardBg)
               .borderRadius(12)
               .alignItems(HorizontalAlign.Start)
-              .onClick(() => {
-                this.openThread(item.tid, item.plainTitle);
-              })
             }
-          }, (item: SearchThreadItem) => `${this.isDark ? 'd' : 'l'}_st_${item.tid}`)
-
-          if (this.hasMore) {
-            ListItem() {
-              Row() {
-                Button(this.loadingMore ? '正在加载更多...' : '加载更多')
-                  .fontSize(13)
-                  .height(36)
+            .padding({ left: 16, right: 16, top: 4, bottom: 16 })
+          }
+          .layoutWeight(1)
+        } else if (this.loading) {
+          Column() {
+            LoadingProgress()
+              .width(40)
+              .height(40)
+              .color(getTheme(this.isDark).accent)
+            Text('正在搜索...')
+              .fontSize(13)
+              .fontColor(getTheme(this.isDark).textSecondary)
+              .margin({ top: 8 })
+          }
+          .layoutWeight(1)
+          .justifyContent(FlexAlign.Center)
+        } else if (this.needLogin) {
+          Column() {
+            StateView({
+              title: '需要登录',
+              message: '龙空搜索功能需要登录后使用，请先登录账号。',
+              actionText: '去登录',
+              onAction: () => {
+                this.goLogin();
+              }
+            })
+          }
+          .layoutWeight(1)
+          .justifyContent(FlexAlign.Center)
+        } else if (this.errorMessage.length > 0) {
+          Column() {
+            StateView({
+              title: '搜索失败',
+              message: this.errorMessage,
+              actionText: '重试',
+              onAction: () => {
+                this.executeSearch(this.submittedKeyword, false);
+              }
+            })
+          }
+          .layoutWeight(1)
+          .justifyContent(FlexAlign.Center)
+        } else if (this.isResultEmpty()) {
+          Column() {
+            StateView({
+              title: '未找到相关内容',
+              message: `没有找到与「${this.submittedKeyword}」匹配的记录，换个关键词试试。`
+            })
+          }
+          .layoutWeight(1)
+          .justifyContent(FlexAlign.Center)
+        } else if (this.searchType === SearchTabType.THREAD) {
+          List({ space: 10 }) {
+            ForEach(this.threadResults, (item: SearchThreadItem) => {
+              ListItem() {
+                Column({ space: 6 }) {
+                  Text() {
+                    ForEach(splitHighlightText(item.rawTitle), (seg: HighlightSegment, sIdx: number) => {
+                      Span(seg.text)
+                        .fontSize(15)
+                        .fontWeight(seg.highlight ? FontWeight.Bold : FontWeight.Medium)
+                        .fontColor(
+                          seg.highlight
+                            ? getTheme(this.isDark).highlightText
+                            : getTheme(this.isDark).textPrimary
+                        )
+                    }, (seg: HighlightSegment, sIdx: number) =>
+                      `${this.isDark ? 'd' : 'l'}_${this.submittedKeyword}_${item.tid}_${sIdx}_${seg.highlight ? 'h' : 'n'}_${seg.text}`
+                    )
+                  }
                   .width('100%')
-                  .backgroundColor(getTheme(this.isDark).accentBg)
-                  .fontColor(getTheme(this.isDark).accent)
-                  .enabled(!this.loadingMore)
-                  .onClick(() => {
-                    this.loadMoreThreads();
-                  })
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+                  Row({ space: 8 }) {
+                    if (item.authorName.length > 0) {
+                      Text(item.authorName)
+                        .fontSize(12)
+                        .fontColor(
+                          item.authorId > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary
+                        )
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .constraintSize({ maxWidth: 110 })
+                        .onClick(() => {
+                          this.openUserProfile(item.authorId, item.authorName);
+                        })
+                    }
+                    if (item.forumName.length > 0) {
+                      Text(item.forumName)
+                        .fontSize(11)
+                        .fontColor(item.fid > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary)
+                        .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                        .borderRadius(4)
+                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .constraintSize({ maxWidth: 96 })
+                        .onClick(() => {
+                          if (item.fid > 0) {
+                            this.openForum(item.fid, item.forumName);
+                          }
+                        })
+                    }
+                    Text(`回 ${item.replyCount}`)
+                      .fontSize(12)
+                      .fontColor(getTheme(this.isDark).textMuted)
+                    Text(`阅 ${item.viewCount}`)
+                      .fontSize(12)
+                      .fontColor(getTheme(this.isDark).textMuted)
+                    Blank()
+                    Text(formatTime(item.dateline))
+                      .fontSize(12)
+                      .fontColor(getTheme(this.isDark).textMuted)
+                  }
+                  .width('100%')
+                }
+                .width('100%')
+                .padding(14)
+                .backgroundColor(getTheme(this.isDark).cardBg)
+                .borderRadius(12)
+                .alignItems(HorizontalAlign.Start)
+                .onClick(() => {
+                  this.openThread(item.tid, item.plainTitle);
+                })
+              }
+            }, (item: SearchThreadItem) => `${this.isDark ? 'd' : 'l'}_st_${this.submittedKeyword}_${item.tid}_${item.rawTitle}`)
+
+            ListItem() {
+              Column() {
+                if (this.hasMore) {
+                  Button(this.loadingMore ? '正在加载更多...' : '加载更多')
+                    .fontSize(13)
+                    .height(36)
+                    .width('100%')
+                    .backgroundColor(getTheme(this.isDark).accentBg)
+                    .fontColor(getTheme(this.isDark).accent)
+                    .enabled(!this.loadingMore)
+                    .onClick(() => {
+                      this.loadMoreThreads();
+                    })
+                } else {
+                  Text('已经到底了')
+                    .fontSize(12)
+                    .fontColor(getTheme(this.isDark).textMuted)
+                    .padding({ top: 8, bottom: 8 })
+                }
               }
               .width('100%')
-              .padding({ top: 4, bottom: 12 })
+              .alignItems(HorizontalAlign.Center)
             }
           }
-        }
-        .layoutWeight(1)
-        .padding({ left: 16, right: 16, bottom: 16 })
-        .scrollBar(BarState.Auto)
-      } else if (this.searchType === SearchTabType.FORUM) {
-        List({ space: 10 }) {
-          ForEach(this.forumResults, (forum: SearchForumItem) => {
-            ListItem() {
-              Row({ space: 12 }) {
-                SearchAvatar({
-                  avatarUrl: forum.avatarUrl,
-                  labelName: forum.name,
-                  isCircle: false
-                })
-                Column({ space: 4 }) {
-                  Text(forum.name)
-                    .fontSize(15)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(getTheme(this.isDark).textPrimary)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  Text(`关注 ${forum.followers} · 主题 ${forum.threads}`)
-                    .fontSize(12)
-                    .fontColor(getTheme(this.isDark).textSecondary)
-                }
-                .layoutWeight(1)
-                .alignItems(HorizontalAlign.Start)
-              }
-              .width('100%')
-              .padding(14)
-              .backgroundColor(getTheme(this.isDark).cardBg)
-              .borderRadius(12)
-              .onClick(() => {
-                this.openForum(forum.fid, forum.name);
-              })
-            }
-          }, (forum: SearchForumItem) => `${this.isDark ? 'd' : 'l'}_sf_${forum.fid}`)
-        }
-        .layoutWeight(1)
-        .padding({ left: 16, right: 16, bottom: 16 })
-        .scrollBar(BarState.Auto)
-      } else {
-        List({ space: 10 }) {
-          ForEach(this.userResults, (user: SearchUserItem) => {
-            ListItem() {
-              Row({ space: 12 }) {
-                SearchAvatar({
-                  avatarUrl: user.avatarUrl,
-                  labelName: user.name,
-                  isCircle: true
-                })
-                Column({ space: 4 }) {
-                  Row({ space: 6 }) {
-                    Text(user.name)
+          .layoutWeight(1)
+          .padding({ left: 16, right: 16, bottom: 16 })
+          .scrollBar(BarState.Auto)
+          .onReachEnd(() => {
+            this.loadMoreThreads();
+          })
+        } else if (this.searchType === SearchTabType.FORUM) {
+          List({ space: 10 }) {
+            ForEach(this.forumResults, (forum: SearchForumItem) => {
+              ListItem() {
+                Row({ space: 12 }) {
+                  SearchAvatar({
+                    avatarUrl: forum.avatarUrl,
+                    labelName: forum.name,
+                    isCircle: false
+                  })
+                  Column({ space: 4 }) {
+                    Text(forum.name)
                       .fontSize(15)
                       .fontWeight(FontWeight.Medium)
                       .fontColor(getTheme(this.isDark).textPrimary)
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    if (user.verifyInfo.length > 0) {
-                      Text(user.verifyInfo)
-                        .fontSize(10)
-                        .fontColor(getTheme(this.isDark).accent)
-                        .backgroundColor(getTheme(this.isDark).accentBg)
-                        .borderRadius(4)
-                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                    Text(`关注 ${forum.followers} · 主题 ${forum.threads}`)
+                      .fontSize(12)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+
+                  Button(
+                    this.togglingForumFid === forum.fid
+                      ? '处理中'
+                      : (forum.isFollow ? '已关注' : '+ 关注')
+                  )
+                    .fontSize(11)
+                    .height(28)
+                    .backgroundColor(
+                      forum.isFollow ? getTheme(this.isDark).surfaceMuted : getTheme(this.isDark).accentSolid
+                    )
+                    .fontColor(forum.isFollow ? getTheme(this.isDark).textPrimary : Color.White)
+                    .enabled(this.togglingForumFid === 0)
+                    .onClick(() => {
+                      this.toggleForumFollow(forum);
+                    })
+                }
+                .width('100%')
+                .padding(14)
+                .backgroundColor(getTheme(this.isDark).cardBg)
+                .borderRadius(12)
+                .onClick(() => {
+                  this.openForum(forum.fid, forum.name);
+                })
+              }
+            }, (forum: SearchForumItem) =>
+              `${this.isDark ? 'd' : 'l'}_sf_${forum.fid}_${forum.isFollow ? '1' : '0'}_${this.togglingForumFid}`
+            )
+          }
+          .layoutWeight(1)
+          .padding({ left: 16, right: 16, bottom: 16 })
+          .scrollBar(BarState.Auto)
+        } else if (this.searchType === SearchTabType.USER) {
+          List({ space: 10 }) {
+            ForEach(this.userResults, (user: SearchUserItem) => {
+              ListItem() {
+                Row({ space: 12 }) {
+                  SearchAvatar({
+                    avatarUrl: user.avatarUrl,
+                    labelName: user.name,
+                    isCircle: true
+                  })
+                  Column({ space: 4 }) {
+                    Row({ space: 6 }) {
+                      Text(user.name)
+                        .fontSize(15)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(getTheme(this.isDark).textPrimary)
                         .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      if (user.verifyInfo.length > 0) {
+                        Text(user.verifyInfo)
+                          .fontSize(10)
+                          .fontColor(getTheme(this.isDark).accent)
+                          .backgroundColor(getTheme(this.isDark).accentBg)
+                          .borderRadius(4)
+                          .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                          .maxLines(1)
+                      }
+                    }
+                    Text(`UID ${user.uid} · 粉丝 ${user.followers}`)
+                      .fontSize(12)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+
+                  Button(
+                    this.togglingUserUid === user.uid
+                      ? '处理中'
+                      : (user.isFollow ? '已关注' : '+ 关注')
+                  )
+                    .fontSize(11)
+                    .height(28)
+                    .backgroundColor(
+                      user.isFollow ? getTheme(this.isDark).surfaceMuted : getTheme(this.isDark).accentSolid
+                    )
+                    .fontColor(user.isFollow ? getTheme(this.isDark).textPrimary : Color.White)
+                    .enabled(this.togglingUserUid === 0)
+                    .onClick(() => {
+                      this.toggleUserFollow(user);
+                    })
+                }
+                .width('100%')
+                .padding(14)
+                .backgroundColor(getTheme(this.isDark).cardBg)
+                .borderRadius(12)
+                .onClick(() => {
+                  this.openUserProfile(user.uid, user.name);
+                })
+              }
+            }, (user: SearchUserItem) =>
+              `${this.isDark ? 'd' : 'l'}_su_${user.uid}_${user.isFollow ? '1' : '0'}_${this.togglingUserUid}`
+            )
+          }
+          .layoutWeight(1)
+          .padding({ left: 16, right: 16, bottom: 16 })
+          .scrollBar(BarState.Auto)
+        } else {
+          List({ space: 10 }) {
+            ForEach(this.bookResults, (book: BookSummary) => {
+              ListItem() {
+                Row({ space: 12 }) {
+                  SearchAvatar({
+                    avatarUrl: book.coverUrl,
+                    labelName: book.title,
+                    isCircle: false
+                  })
+
+                  Column({ space: 4 }) {
+                    Row({ space: 6 }) {
+                      Text(book.title)
+                        .fontSize(15)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(getTheme(this.isDark).textPrimary)
+                        .layoutWeight(1)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      if (book.score > 0) {
+                        Text(`${(book.score / 10).toFixed(1)} 分`)
+                          .fontSize(11)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor(getTheme(this.isDark).accent)
+                          .backgroundColor(getTheme(this.isDark).accentBg)
+                          .borderRadius(4)
+                          .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                      }
+                    }
+                    .width('100%')
+
+                    Row({ space: 8 }) {
+                      if (book.author.length > 0) {
+                        Text(book.author)
+                          .fontSize(12)
+                          .fontColor(getTheme(this.isDark).textSecondary)
+                      }
+                      Text(book.finished ? '已完本' : '连载中')
+                        .fontSize(11)
+                        .fontColor(getTheme(this.isDark).textMuted)
+                      if (book.wordCount > 0) {
+                        Text(formatWordCount(book.wordCount))
+                          .fontSize(11)
+                          .fontColor(getTheme(this.isDark).textMuted)
+                      }
+                    }
+
+                    if (book.intro.length > 0) {
+                      Text(book.intro)
+                        .fontSize(12)
+                        .fontColor(getTheme(this.isDark).textMuted)
+                        .maxLines(2)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
                     }
                   }
-                  Text(`UID ${user.uid} · 粉丝 ${user.followers}`)
-                    .fontSize(12)
-                    .fontColor(getTheme(this.isDark).textSecondary)
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
                 }
-                .layoutWeight(1)
-                .alignItems(HorizontalAlign.Start)
+                .width('100%')
+                .padding(14)
+                .backgroundColor(getTheme(this.isDark).cardBg)
+                .borderRadius(12)
+                .onClick(() => {
+                  this.openBookDetail(book);
+                })
               }
-              .width('100%')
-              .padding(14)
-              .backgroundColor(getTheme(this.isDark).cardBg)
-              .borderRadius(12)
-              .onClick(() => {
-                this.openUserProfile(user.uid, user.name);
-              })
-            }
-          }, (user: SearchUserItem) => `${this.isDark ? 'd' : 'l'}_su_${user.uid}`)
+            }, (book: BookSummary) => `${this.isDark ? 'd' : 'l'}_sb_${book.bid}`)
+          }
+          .layoutWeight(1)
+          .padding({ left: 16, right: 16, bottom: 16 })
+          .scrollBar(BarState.Auto)
         }
-        .layoutWeight(1)
-        .padding({ left: 16, right: 16, bottom: 16 })
-        .scrollBar(BarState.Auto)
       }
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(getTheme(this.isDark).pageBg)
+      .width('100%')
+      .height('100%')
+      .backgroundColor(getTheme(this.isDark).pageBg)
     }
     .hideTitleBar(true)
     .onShown(() => {
@@ -654,7 +1055,7 @@ export struct SearchPage {
         return;
       }
       if (this.needLogin && CookieStore.getInstance().hasCookie() && this.submittedKeyword.length > 0) {
-        this.executeSearch(this.submittedKeyword);
+        this.executeSearch(this.submittedKeyword, false);
       }
     })
   }

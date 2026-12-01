@@ -1,4 +1,5 @@
-import { ApiError, ErrorKind, ThreadImageItem, UploadedImage } from '../model/Models';
+import { inputMethod } from '@kit.IMEKit';
+import { ApiError, ErrorKind, QuickUserItem, ThreadImageItem, UploadedImage } from '../model/Models';
 import { LkongApi } from '../network/LkongApi';
 import { CookieStore } from '../store/CookieStore';
 import { DraftPrefs } from '../store/DraftPrefs';
@@ -6,16 +7,21 @@ import { DisplayPrefs } from '../store/DisplayPrefs';
 import { EmotionPicker } from '../components/EmotionPicker';
 import { AttachmentItem, ImageAttachmentBar } from '../components/ImageAttachmentBar';
 import { ImageViewerOverlay } from '../components/ImageViewerOverlay';
+import { LinkActionDialog } from '../components/LinkActionDialog';
 import { PostCard } from '../components/PostCard';
 import { StateView } from '../components/StateView';
+import { safeAvatarInitial } from '../utils/AvatarUtils';
 import { extractImagesFromContent } from '../utils/ContentUtils';
 import { pickImageUris, prepareAndUploadImage } from '../utils/ImageUploadUtils';
 import {
   buildPostContentJson,
   formatEmotionToken,
   hasPublishableContent,
+  insertTextAt,
+  MentionRef,
   parseEditablePostContent,
-  removeLastTokenOrChar
+  removeTokenOrCharAt,
+  uploadedImageUrl
 } from '../utils/PostComposerUtils';
 import {
   KEY_FORUM_REFRESH_FID,
@@ -33,7 +39,7 @@ const MAX_ATTACHMENTS: number = 9;
 
 /**
  * 统一发布与编辑页：支持发新帖（mode='new'）、回复/引用回复（mode='reply'）与编辑自己的主楼/楼层（mode='edit'）。
- * 支持官方表情面板、系统相册选图压缩上传、实时预览看图与仅本机自动草稿缓存。
+ * 支持光标处插入官方表情与 @提及用户、系统相册选图压缩调序上传、无损编辑风险提示、实时预览看图与 UID 隔离草稿。
  */
 @Component
 export struct ComposePage {
@@ -51,16 +57,29 @@ export struct ComposePage {
 
   @State loadingEdit: boolean = false;
   @State editLoadError: string = '';
+  @State editNeedLogin: boolean = false;
   @State editLocked: boolean = false;
+  @State editLossWarnings: string[] = [];
 
   @State titleText: string = '';
   @State contentText: string = '';
   @State attachments: AttachmentItem[] = [];
+  @State mentionRefs: MentionRef[] = [];
   @State showEmotionPicker: boolean = false;
   @State previewMode: boolean = false;
   @State previewJson: string = '';
   @State submitting: boolean = false;
   @State draftRestored: boolean = false;
+
+  @State showMentionModal: boolean = false;
+  @State mentionQuery: string = '';
+  @State mentionSearching: boolean = false;
+  @State mentionResults: QuickUserItem[] = [];
+  @State mentionSearchHint: string = '输入龙空用户名关键词搜索，点击即可 @提及';
+
+  @State showLossConfirmModal: boolean = false;
+  @State showLeaveConfirmModal: boolean = false;
+  @State activeLinkUrl: string = '';
 
   @State showImageViewer: boolean = false;
   @State viewerImages: ThreadImageItem[] = [];
@@ -68,6 +87,9 @@ export struct ComposePage {
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
 
+  private contentController: TextAreaController = new TextAreaController();
+  private selectionStart: number = 0;
+  private selectionEnd: number = 0;
   private draftKey: string = '';
   private draftInitialized: boolean = false;
   private draftTimerId: number = -1;
@@ -76,8 +98,16 @@ export struct ComposePage {
   private attachmentSeq: number = 0;
   private readyHandled: boolean = false;
   private bootstrapped: boolean = false;
+  private disappeared: boolean = false;
+  private userEditedBeforeBootstrap: boolean = false;
+  private originalTitle: string = '';
+  private originalTitleLen: number = 0;
+  private originalContent: string = '';
+  private originalImagesSig: string = '';
+  private mentionSearchSeq: number = 0;
 
   aboutToDisappear(): void {
+    this.disappeared = true;
     if (this.draftTimerId >= 0) {
       clearTimeout(this.draftTimerId);
       this.draftTimerId = -1;
@@ -87,11 +117,50 @@ export struct ComposePage {
     }
   }
 
+  private hideKeyboard(): void {
+    try {
+      inputMethod.getController().stopInputSession();
+    } catch (error) {
+      // 忽略软键盘未弹出时的收起异常。
+    }
+  }
+
+  private async resolveCurrentUid(): Promise<number> {
+    const cached = LkongApi.getInstance().getCachedCurrentUser();
+    if (cached !== null && cached.uid > 0) {
+      return cached.uid;
+    }
+    if (!CookieStore.getInstance().hasCookie()) {
+      return 0;
+    }
+    try {
+      const me = await LkongApi.getInstance().ensureCurrentUser();
+      return me.uid;
+    } catch (error) {
+      return 0;
+    }
+  }
+
   private async bootstrap(): Promise<void> {
     const ctx = getHostContext(this.getUIContext());
     await CookieStore.getInstance().ensureInit(ctx);
     await DisplayPrefs.getInstance().ensureInit(ctx);
     await DraftPrefs.getInstance().ensureInit(ctx);
+    if (this.disappeared) {
+      return;
+    }
+
+    const uid = await this.resolveCurrentUid();
+    if (this.disappeared) {
+      return;
+    }
+    if (this.mode === 'new') {
+      this.draftKey = DraftPrefs.buildNewThreadDraftKey(this.fid, uid);
+    } else if (this.mode === 'reply') {
+      this.draftKey = DraftPrefs.buildReplyDraftKey(this.tid, this.quotePid, uid);
+    } else {
+      this.draftKey = '';
+    }
     this.bootstrapped = true;
 
     if (this.mode === 'edit') {
@@ -100,9 +169,14 @@ export struct ComposePage {
     }
 
     const saved = await DraftPrefs.getInstance().getDraft(this.draftKey);
-    if (saved !== null) {
+    if (this.disappeared) {
+      return;
+    }
+    if (saved !== null && !this.userEditedBeforeBootstrap) {
       this.titleText = this.mode === 'new' ? saved.title : '';
       this.contentText = saved.content;
+      this.selectionStart = saved.content.length;
+      this.selectionEnd = saved.content.length;
       const restoredItems: AttachmentItem[] = [];
       for (const img of saved.images) {
         this.attachmentSeq = this.attachmentSeq + 1;
@@ -123,15 +197,31 @@ export struct ComposePage {
     this.draftInitialized = true;
   }
 
+  private buildImagesSignature(items: AttachmentItem[]): string {
+    const keys: string[] = [];
+    for (const item of items) {
+      if (item.status === 'done' && item.key.length > 0) {
+        keys.push(item.key);
+      }
+    }
+    return keys.join('|');
+  }
+
   private async loadPostForEdit(): Promise<void> {
     if (this.tid <= 0 || this.editPid.length === 0) {
       this.editLoadError = '无效的编辑帖子参数。';
+      this.editNeedLogin = false;
       return;
     }
     this.loadingEdit = true;
     this.editLoadError = '';
+    this.editNeedLogin = false;
+    this.editLossWarnings = [];
     try {
       const post = await LkongApi.getInstance().getPostForEdit(this.tid, this.editPid);
+      if (this.disappeared) {
+        return;
+      }
       if (post.firstPid.length > 0) {
         this.isPrimaryPost = post.firstPid === this.editPid;
       }
@@ -141,6 +231,11 @@ export struct ComposePage {
       }
       const parsed = parseEditablePostContent(post.content);
       this.contentText = parsed.text;
+      this.selectionStart = parsed.text.length;
+      this.selectionEnd = parsed.text.length;
+      this.mentionRefs = parsed.mentions;
+      this.editLossWarnings = parsed.lossWarnings;
+
       const loadedItems: AttachmentItem[] = [];
       for (const img of parsed.images) {
         this.attachmentSeq = this.attachmentSeq + 1;
@@ -155,14 +250,37 @@ export struct ComposePage {
         });
       }
       this.attachments = loadedItems;
+
+      this.originalTitle = this.titleText;
+      this.originalTitleLen = this.titleText.length;
+      this.originalContent = parsed.text;
+      this.originalImagesSig = this.buildImagesSignature(loadedItems);
+
       if (post.isLocked) {
         showToast(this.getUIContext(), '该楼层已被锁定，禁止编辑');
       }
     } catch (error) {
-      this.editLoadError = error instanceof ApiError ? error.message : '加载原帖内容失败，请重试。';
+      if (this.disappeared) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        this.editNeedLogin = true;
+        this.editLoadError = error.message;
+      } else {
+        this.editLoadError = error instanceof ApiError ? error.message : '加载原帖内容失败，请重试。';
+      }
     } finally {
-      this.loadingEdit = false;
+      if (!this.disappeared) {
+        this.loadingEdit = false;
+      }
     }
+  }
+
+  private effectiveMaxTitleLength(): number {
+    if (this.mode === 'edit' && this.originalTitleLen > MAX_TITLE_LENGTH) {
+      return this.originalTitleLen;
+    }
+    return MAX_TITLE_LENGTH;
   }
 
   private collectUploadedImages(): UploadedImage[] {
@@ -180,7 +298,7 @@ export struct ComposePage {
   }
 
   private scheduleDraftSave(): void {
-    if (this.mode === 'edit' || !this.draftInitialized || this.submitted) {
+    if (this.disappeared || this.mode === 'edit' || !this.draftInitialized || this.submitted) {
       return;
     }
     if (this.draftTimerId >= 0) {
@@ -188,7 +306,9 @@ export struct ComposePage {
     }
     this.draftTimerId = setTimeout(() => {
       this.draftTimerId = -1;
-      this.saveDraftNow();
+      if (!this.disappeared) {
+        this.saveDraftNow();
+      }
     }, 500);
   }
 
@@ -207,15 +327,51 @@ export struct ComposePage {
   private async clearLocalDraft(): Promise<void> {
     this.titleText = '';
     this.contentText = '';
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
     this.attachments = [];
+    this.mentionRefs = [];
     this.draftRestored = false;
     this.previewJson = '';
     await DraftPrefs.getInstance().clearDraft(this.draftKey);
-    showToast(this.getUIContext(), '已清空草稿');
+    if (!this.disappeared) {
+      showToast(this.getUIContext(), '已清空草稿');
+    }
   }
 
   private hasAnyDraftContent(): boolean {
     return this.titleText.trim().length > 0 || this.contentText.trim().length > 0 || this.attachments.length > 0;
+  }
+
+  private hasUnsavedChanges(): boolean {
+    if (this.submitted) {
+      return false;
+    }
+    if (this.mode === 'edit') {
+      if (this.loadingEdit || this.editLoadError.length > 0) {
+        return false;
+      }
+      if (this.isPrimaryPost && this.titleText !== this.originalTitle) {
+        return true;
+      }
+      if (this.contentText !== this.originalContent) {
+        return true;
+      }
+      return this.buildImagesSignature(this.attachments) !== this.originalImagesSig;
+    }
+    return this.hasUploadingImages();
+  }
+
+  private requestLeavePage(): void {
+    if (this.submitting) {
+      return;
+    }
+    if (this.hasUnsavedChanges()) {
+      this.hideKeyboard();
+      this.showLeaveConfirmModal = true;
+      return;
+    }
+    AppNavigator.getInstance().pop();
   }
 
   private hasUploadingImages(): boolean {
@@ -236,6 +392,126 @@ export struct ComposePage {
     return false;
   }
 
+  private insertTokenAtCaret(token: string): void {
+    this.userEditedBeforeBootstrap = true;
+    const rawStart = Math.max(0, Math.min(this.contentText.length, this.selectionStart));
+    const rawEnd = Math.max(rawStart, Math.min(this.contentText.length, this.selectionEnd));
+    let baseText = this.contentText;
+    if (rawEnd > rawStart) {
+      baseText = baseText.slice(0, rawStart) + baseText.slice(rawEnd);
+    }
+    const edited = insertTextAt(baseText, rawStart, token);
+    this.contentText = edited.text;
+    this.selectionStart = edited.caret;
+    this.selectionEnd = edited.caret;
+    try {
+      this.contentController.caretPosition(edited.caret);
+    } catch (error) {
+      // 忽略未聚焦时的光标同步异常。
+    }
+    this.scheduleDraftSave();
+  }
+
+  private backspaceAtCaret(): void {
+    this.userEditedBeforeBootstrap = true;
+    const rawStart = Math.max(0, Math.min(this.contentText.length, this.selectionStart));
+    const rawEnd = Math.max(rawStart, Math.min(this.contentText.length, this.selectionEnd));
+    if (rawEnd > rawStart) {
+      this.contentText = this.contentText.slice(0, rawStart) + this.contentText.slice(rawEnd);
+      this.selectionStart = rawStart;
+      this.selectionEnd = rawStart;
+      try {
+        this.contentController.caretPosition(rawStart);
+      } catch (error) {
+        // 忽略。
+      }
+      this.scheduleDraftSave();
+      return;
+    }
+    const pos = rawStart > 0 ? rawStart : this.contentText.length;
+    const edited = removeTokenOrCharAt(this.contentText, pos);
+    this.contentText = edited.text;
+    this.selectionStart = edited.caret;
+    this.selectionEnd = edited.caret;
+    try {
+      this.contentController.caretPosition(edited.caret);
+    } catch (error) {
+      // 忽略。
+    }
+    this.scheduleDraftSave();
+  }
+
+  private openMentionModal(): void {
+    if (!CookieStore.getInstance().hasCookie()) {
+      showToast(this.getUIContext(), '请先登录后再使用 @提及');
+      AppNavigator.getInstance().push(Routes.LOGIN);
+      return;
+    }
+    this.hideKeyboard();
+    this.showEmotionPicker = false;
+    this.mentionQuery = '';
+    this.mentionResults = [];
+    this.mentionSearchHint = '输入龙空用户名关键词搜索，点击即可 @提及';
+    this.showMentionModal = true;
+  }
+
+  private async runMentionSearch(): Promise<void> {
+    const q = this.mentionQuery.trim();
+    if (q.length === 0) {
+      showToast(this.getUIContext(), '请输入要搜索的用户名');
+      return;
+    }
+    const seq = this.mentionSearchSeq + 1;
+    this.mentionSearchSeq = seq;
+    this.mentionSearching = true;
+    this.mentionSearchHint = '';
+    try {
+      const list = await LkongApi.getInstance().quickSearchUsers(q, () => !this.disappeared && this.mentionSearchSeq === seq);
+      if (this.disappeared || this.mentionSearchSeq !== seq) {
+        return;
+      }
+      this.mentionResults = list;
+      if (list.length === 0) {
+        this.mentionSearchHint = `未找到包含「${q}」的用户`;
+      }
+    } catch (error) {
+      if (this.disappeared || this.mentionSearchSeq !== seq) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.CANCELLED) {
+        return;
+      }
+      this.mentionSearchHint = error instanceof ApiError ? error.message : '用户搜索失败，请重试。';
+    } finally {
+      if (!this.disappeared && this.mentionSearchSeq === seq) {
+        this.mentionSearching = false;
+      }
+    }
+  }
+
+  private pickMentionUser(user: QuickUserItem): void {
+    if (user.uid <= 0 || user.name.length === 0) {
+      return;
+    }
+    let exists = false;
+    for (const ref of this.mentionRefs) {
+      if (ref.name === user.name) {
+        exists = true;
+        break;
+      }
+    }
+    if (!exists) {
+      const nextRefs: MentionRef[] = [];
+      for (const ref of this.mentionRefs) {
+        nextRefs.push(ref);
+      }
+      nextRefs.push({ uid: user.uid, name: user.name });
+      this.mentionRefs = nextRefs;
+    }
+    this.showMentionModal = false;
+    this.insertTokenAtCaret(`@${user.name} `);
+  }
+
   private async pickImages(): Promise<void> {
     if (!CookieStore.getInstance().hasCookie()) {
       showToast(this.getUIContext(), '请先登录后再上传图片');
@@ -247,9 +523,10 @@ export struct ComposePage {
       showToast(this.getUIContext(), `最多只能添加 ${MAX_ATTACHMENTS} 张图片`);
       return;
     }
+    this.userEditedBeforeBootstrap = true;
     try {
       const uris = await pickImageUris(remaining);
-      if (uris.length === 0) {
+      if (this.disappeared || uris.length === 0) {
         return;
       }
       const nextList: AttachmentItem[] = [];
@@ -274,7 +551,9 @@ export struct ComposePage {
       this.attachments = nextList;
       this.processUploadQueue();
     } catch (error) {
-      showToast(this.getUIContext(), '打开相册失败，请稍后重试');
+      if (!this.disappeared) {
+        showToast(this.getUIContext(), '打开相册失败，请稍后重试');
+      }
     }
   }
 
@@ -283,6 +562,26 @@ export struct ComposePage {
     for (const item of this.attachments) {
       if (item.localId === updated.localId) {
         nextList.push(updated);
+      } else {
+        nextList.push(item);
+      }
+    }
+    this.attachments = nextList;
+  }
+
+  private failRemainingUploading(errorText: string): void {
+    const nextList: AttachmentItem[] = [];
+    for (const item of this.attachments) {
+      if (item.status === 'uploading') {
+        nextList.push({
+          localId: item.localId,
+          localUri: item.localUri,
+          status: 'error',
+          errorText: errorText,
+          key: '',
+          width: 0,
+          height: 0
+        });
       } else {
         nextList.push(item);
       }
@@ -319,6 +618,59 @@ export struct ComposePage {
     this.scheduleDraftSave();
   }
 
+  private moveAttachment(localId: string, delta: number): void {
+    let idx = -1;
+    for (let i = 0; i < this.attachments.length; i++) {
+      if (this.attachments[i].localId === localId) {
+        idx = i;
+        break;
+      }
+    }
+    const targetIdx = idx + delta;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= this.attachments.length) {
+      return;
+    }
+    const nextList: AttachmentItem[] = [];
+    for (const item of this.attachments) {
+      nextList.push(item);
+    }
+    const tmp = nextList[idx];
+    nextList[idx] = nextList[targetIdx];
+    nextList[targetIdx] = tmp;
+    this.attachments = nextList;
+    this.scheduleDraftSave();
+  }
+
+  private previewAttachment(target: AttachmentItem): void {
+    const images: ThreadImageItem[] = [];
+    let matchedIdx = 0;
+    for (let i = 0; i < this.attachments.length; i++) {
+      const item = this.attachments[i];
+      if (item.status !== 'done') {
+        continue;
+      }
+      const src = item.key.length > 0 ? uploadedImageUrl(item.key) : item.localUri;
+      if (src.length === 0) {
+        continue;
+      }
+      if (item.localId === target.localId) {
+        matchedIdx = images.length;
+      }
+      images.push({
+        url: src,
+        pid: item.localId,
+        floor: `附件 #${i + 1}`,
+        authorName: '待发表'
+      });
+    }
+    if (images.length === 0) {
+      return;
+    }
+    this.viewerImages = images;
+    this.viewerIndex = matchedIdx;
+    this.showImageViewer = true;
+  }
+
   private findNextUploading(): AttachmentItem | null {
     for (const item of this.attachments) {
       if (item.status === 'uploading') {
@@ -334,13 +686,16 @@ export struct ComposePage {
     }
     this.uploadRunning = true;
     try {
-      while (true) {
+      while (!this.disappeared) {
         const target = this.findNextUploading();
         if (target === null) {
           break;
         }
         try {
-          const uploaded = await prepareAndUploadImage(target.localUri);
+          const uploaded = await prepareAndUploadImage(target.localUri, () => !this.disappeared);
+          if (this.disappeared) {
+            break;
+          }
           this.updateAttachmentItem({
             localId: target.localId,
             localUri: target.localUri,
@@ -352,6 +707,9 @@ export struct ComposePage {
           });
           this.scheduleDraftSave();
         } catch (error) {
+          if (this.disappeared) {
+            break;
+          }
           const errMsg = error instanceof ApiError ? error.message : '上传失败';
           this.updateAttachmentItem({
             localId: target.localId,
@@ -364,6 +722,8 @@ export struct ComposePage {
           });
           showToast(this.getUIContext(), errMsg);
           if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+            this.failRemainingUploading('登录态已失效');
+            AppNavigator.getInstance().push(Routes.LOGIN);
             break;
           }
         }
@@ -375,7 +735,8 @@ export struct ComposePage {
 
   private togglePreview(): void {
     if (!this.previewMode) {
-      this.previewJson = buildPostContentJson(this.contentText, this.collectUploadedImages());
+      this.hideKeyboard();
+      this.previewJson = buildPostContentJson(this.contentText, this.collectUploadedImages(), this.mentionRefs);
       this.showEmotionPicker = false;
       this.previewMode = true;
     } else {
@@ -431,6 +792,15 @@ export struct ComposePage {
     AppStorage.setOrCreate(KEY_THREAD_REFRESH_SEQ, nextSeq);
   }
 
+  private requestSubmit(): void {
+    if (this.mode === 'edit' && this.editLossWarnings.length > 0) {
+      this.hideKeyboard();
+      this.showLossConfirmModal = true;
+      return;
+    }
+    this.submit();
+  }
+
   private async submit(): Promise<void> {
     if (this.submitting || this.loadingEdit) {
       return;
@@ -454,6 +824,7 @@ export struct ComposePage {
     }
 
     const trimmedTitle = this.titleText.trim();
+    const maxTitleLen = this.effectiveMaxTitleLength();
     if (this.needsTitleField()) {
       if (this.mode === 'new' && this.fid <= 0) {
         showToast(this.getUIContext(), '无效的版块 ID');
@@ -463,8 +834,8 @@ export struct ComposePage {
         showToast(this.getUIContext(), '请输入主题标题');
         return;
       }
-      if (trimmedTitle.length > MAX_TITLE_LENGTH) {
-        showToast(this.getUIContext(), `主题标题不能超过 ${MAX_TITLE_LENGTH} 字`);
+      if (trimmedTitle.length > maxTitleLen) {
+        showToast(this.getUIContext(), `主题标题不能超过 ${maxTitleLen} 字`);
         return;
       }
     }
@@ -479,7 +850,8 @@ export struct ComposePage {
       return;
     }
 
-    const contentJson = buildPostContentJson(this.contentText, images);
+    this.hideKeyboard();
+    const contentJson = buildPostContentJson(this.contentText, images, this.mentionRefs);
     this.submitting = true;
     try {
       if (this.mode === 'new') {
@@ -487,6 +859,9 @@ export struct ComposePage {
         this.submitted = true;
         await DraftPrefs.getInstance().clearDraft(this.draftKey);
         AppStorage.setOrCreate(KEY_FORUM_REFRESH_FID, this.fid);
+        if (this.disappeared) {
+          return;
+        }
         showToast(this.getUIContext(), '发帖成功');
         const nextParams: ThreadRouteParams = {
           tid: newTid,
@@ -500,24 +875,36 @@ export struct ComposePage {
           contentJson,
           this.isPrimaryPost ? trimmedTitle : undefined
         );
+        if (this.disappeared) {
+          return;
+        }
         if (!ok) {
           showToast(this.getUIContext(), '编辑保存未生效，请稍后重试');
           return;
         }
         this.submitted = true;
         this.notifyThreadRefresh(this.editPid, 0);
+        if (this.isPrimaryPost && this.fid > 0) {
+          AppStorage.setOrCreate(KEY_FORUM_REFRESH_FID, this.fid);
+        }
         showToast(this.getUIContext(), '已保存修改');
         AppNavigator.getInstance().pop();
       } else {
         const replyPost = await LkongApi.getInstance().replyThread(this.tid, contentJson, this.quotePid);
         this.submitted = true;
         await DraftPrefs.getInstance().clearDraft(this.draftKey);
+        if (this.disappeared) {
+          return;
+        }
         const parsedLou = Number(replyPost.floor);
         this.notifyThreadRefresh(replyPost.pid, isNaN(parsedLou) ? 0 : parsedLou);
         showToast(this.getUIContext(), '回复成功');
         AppNavigator.getInstance().pop();
       }
     } catch (error) {
+      if (this.disappeared) {
+        return;
+      }
       if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
         showToast(this.getUIContext(), error.message);
         AppNavigator.getInstance().push(Routes.LOGIN);
@@ -526,7 +913,9 @@ export struct ComposePage {
         showToast(this.getUIContext(), message);
       }
     } finally {
-      this.submitting = false;
+      if (!this.disappeared) {
+        this.submitting = false;
+      }
     }
   }
 
@@ -540,8 +929,9 @@ export struct ComposePage {
               .height(32)
               .backgroundColor(getTheme(this.isDark).surfaceMuted)
               .fontColor(getTheme(this.isDark).textPrimary)
+              .enabled(!this.submitting)
               .onClick(() => {
-                AppNavigator.getInstance().pop();
+                this.requestLeavePage();
               })
 
             Text(this.pageTitle())
@@ -559,7 +949,7 @@ export struct ComposePage {
                 this.previewMode ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).accentBg
               )
               .fontColor(this.previewMode ? Color.White : getTheme(this.isDark).accent)
-              .enabled(!this.loadingEdit && this.editLoadError.length === 0)
+              .enabled(!this.loadingEdit && this.editLoadError.length === 0 && !this.submitting)
               .onClick(() => {
                 this.togglePreview();
               })
@@ -579,7 +969,7 @@ export struct ComposePage {
               )
               .enabled(!this.submitting && !this.loadingEdit && !this.editLocked && this.editLoadError.length === 0)
               .onClick(() => {
-                this.submit();
+                this.requestSubmit();
               })
           }
           .width('100%')
@@ -601,11 +991,15 @@ export struct ComposePage {
           } else if (this.editLoadError.length > 0) {
             Column() {
               StateView({
-                title: '加载失败',
+                title: this.editNeedLogin ? '需要登录' : '加载失败',
                 message: this.editLoadError,
-                actionText: '重试',
+                actionText: this.editNeedLogin ? '去登录' : '重试',
                 onAction: () => {
-                  this.loadPostForEdit();
+                  if (this.editNeedLogin) {
+                    AppNavigator.getInstance().push(Routes.LOGIN);
+                  } else {
+                    this.loadPostForEdit();
+                  }
                 }
               })
             }
@@ -652,6 +1046,9 @@ export struct ComposePage {
                   canFavorite: false,
                   onImageClick: (url: string) => {
                     this.openPreviewImage(url);
+                  },
+                  onLinkClick: (url: string) => {
+                    this.activeLinkUrl = url;
                   }
                 })
               }
@@ -661,6 +1058,24 @@ export struct ComposePage {
           } else {
             Scroll() {
               Column({ space: 10 }) {
+                if (this.mode === 'edit' && this.editLossWarnings.length > 0) {
+                  Column({ space: 4 }) {
+                    Text('排版保真提示')
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(getTheme(this.isDark).dangerText)
+                    Text(`原帖包含 ${this.editLossWarnings.join('、')}，通过移动端纯文本编辑保存可能会简化这些富文本样式或特殊嵌入块。`)
+                      .fontSize(12)
+                      .lineHeight(18)
+                      .fontColor(getTheme(this.isDark).dangerText)
+                  }
+                  .width('100%')
+                  .padding(12)
+                  .backgroundColor(getTheme(this.isDark).dangerBg)
+                  .borderRadius(10)
+                  .alignItems(HorizontalAlign.Start)
+                }
+
                 if (this.needsTitleField()) {
                   Column({ space: 8 }) {
                     Row() {
@@ -672,10 +1087,10 @@ export struct ComposePage {
                         .fontSize(12)
                         .fontColor(getTheme(this.isDark).textSecondary)
                       Blank()
-                      Text(`${this.titleText.length}/${MAX_TITLE_LENGTH}`)
+                      Text(`${this.titleText.length}/${this.effectiveMaxTitleLength()}`)
                         .fontSize(12)
                         .fontColor(
-                          this.titleText.length > MAX_TITLE_LENGTH
+                          this.titleText.length > this.effectiveMaxTitleLength()
                             ? getTheme(this.isDark).dangerText
                             : getTheme(this.isDark).textMuted
                         )
@@ -683,16 +1098,20 @@ export struct ComposePage {
                     .width('100%')
 
                     TextInput({
-                      placeholder: `在此输入主题（${MAX_TITLE_LENGTH} 字内）`,
+                      placeholder: `在此输入主题（${this.effectiveMaxTitleLength()} 字内）`,
                       text: this.titleText
                     })
                       .height(42)
                       .fontSize(15)
-                      .maxLength(MAX_TITLE_LENGTH)
+                      .maxLength(this.effectiveMaxTitleLength())
                       .fontColor(getTheme(this.isDark).textPrimary)
                       .placeholderColor(getTheme(this.isDark).textMuted)
                       .backgroundColor(getTheme(this.isDark).inputBg)
+                      .onFocus(() => {
+                        this.showEmotionPicker = false;
+                      })
                       .onChange((val: string) => {
+                        this.userEditedBeforeBootstrap = true;
                         this.titleText = val;
                         this.scheduleDraftSave();
                       })
@@ -752,24 +1171,33 @@ export struct ComposePage {
                 Column({ space: 6 }) {
                   TextArea({
                     placeholder: this.mode === 'edit'
-                      ? '修改正文内容…（可插入龙空表情或图片）'
-                      : '输入正文内容…（可插入龙空表情或上传图片，仅本机暂存草稿）',
-                    text: this.contentText
+                      ? '修改正文内容…（支持表情、图片、@提及与 [文本](链接)）'
+                      : '输入正文内容…（支持表情、图片、@提及与 [文本](链接)，仅本机暂存草稿）',
+                    text: this.contentText,
+                    controller: this.contentController
                   })
                     .width('100%')
-                    .height(this.showEmotionPicker ? 160 : 240)
+                    .height(this.showEmotionPicker ? 150 : 230)
                     .fontSize(15)
                     .fontColor(getTheme(this.isDark).textPrimary)
                     .placeholderColor(getTheme(this.isDark).textMuted)
                     .backgroundColor(getTheme(this.isDark).inputBg)
+                    .onFocus(() => {
+                      this.showEmotionPicker = false;
+                    })
+                    .onTextSelectionChange((start: number, end: number) => {
+                      this.selectionStart = start;
+                      this.selectionEnd = end;
+                    })
                     .onChange((val: string) => {
+                      this.userEditedBeforeBootstrap = true;
                       this.contentText = val;
                       this.scheduleDraftSave();
                     })
 
                   if (this.mode !== 'edit' && (this.draftRestored || this.hasAnyDraftContent())) {
                     Row({ space: 8 }) {
-                      Text('本机自动暂存草稿')
+                      Text('本机按账号隔离暂存草稿')
                         .fontSize(11)
                         .fontColor(getTheme(this.isDark).textMuted)
                       Blank()
@@ -792,11 +1220,21 @@ export struct ComposePage {
 
                 ImageAttachmentBar({
                   items: this.attachments,
+                  maxCount: MAX_ATTACHMENTS,
                   onRetry: (localId: string) => {
                     this.retryAttachment(localId);
                   },
                   onRemove: (localId: string) => {
                     this.removeAttachment(localId);
+                  },
+                  onPreview: (item: AttachmentItem) => {
+                    this.previewAttachment(item);
+                  },
+                  onMoveLeft: (localId: string) => {
+                    this.moveAttachment(localId, -1);
+                  },
+                  onMoveRight: (localId: string) => {
+                    this.moveAttachment(localId, 1);
                   }
                 })
               }
@@ -805,7 +1243,7 @@ export struct ComposePage {
             .layoutWeight(1)
 
             Column({ space: 8 }) {
-              Row({ space: 10 }) {
+              Row({ space: 8 }) {
                 Button(this.showEmotionPicker ? '收起表情' : '表情')
                   .fontSize(12)
                   .height(32)
@@ -814,6 +1252,9 @@ export struct ComposePage {
                   )
                   .fontColor(this.showEmotionPicker ? Color.White : getTheme(this.isDark).accent)
                   .onClick(() => {
+                    if (!this.showEmotionPicker) {
+                      this.hideKeyboard();
+                    }
                     this.showEmotionPicker = !this.showEmotionPicker;
                   })
 
@@ -827,9 +1268,18 @@ export struct ComposePage {
                     this.pickImages();
                   })
 
+                Button('@提及')
+                  .fontSize(12)
+                  .height(32)
+                  .backgroundColor(getTheme(this.isDark).accentBg)
+                  .fontColor(getTheme(this.isDark).accent)
+                  .onClick(() => {
+                    this.openMentionModal();
+                  })
+
                 Blank()
 
-                Text('点击预览可看表情效果')
+                Text(`${this.contentText.length} 字`)
                   .fontSize(11)
                   .fontColor(getTheme(this.isDark).textMuted)
               }
@@ -838,12 +1288,10 @@ export struct ComposePage {
               if (this.showEmotionPicker) {
                 EmotionPicker({
                   onSelect: (id: number) => {
-                    this.contentText = `${this.contentText}${formatEmotionToken(id)}`;
-                    this.scheduleDraftSave();
+                    this.insertTokenAtCaret(formatEmotionToken(id));
                   },
                   onBackspace: () => {
-                    this.contentText = removeLastTokenOrChar(this.contentText);
-                    this.scheduleDraftSave();
+                    this.backspaceAtCaret();
                   }
                 })
               }
@@ -856,6 +1304,248 @@ export struct ComposePage {
         .width('100%')
         .height('100%')
         .backgroundColor(getTheme(this.isDark).pageBg)
+
+        if (this.showMentionModal) {
+          Column() {
+            Column({ space: 10 }) {
+              Row() {
+                Text('@提及坛友')
+                  .fontSize(16)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(getTheme(this.isDark).textPrimary)
+                Blank()
+                Text('关闭')
+                  .fontSize(13)
+                  .fontColor(getTheme(this.isDark).textSecondary)
+                  .onClick(() => {
+                    this.showMentionModal = false;
+                  })
+              }
+              .width('100%')
+
+              Row({ space: 8 }) {
+                TextInput({
+                  placeholder: '输入用户名搜索',
+                  text: this.mentionQuery
+                })
+                  .height(38)
+                  .fontSize(14)
+                  .fontColor(getTheme(this.isDark).textPrimary)
+                  .placeholderColor(getTheme(this.isDark).textMuted)
+                  .backgroundColor(getTheme(this.isDark).inputBg)
+                  .enterKeyType(EnterKeyType.Search)
+                  .layoutWeight(1)
+                  .onChange((val: string) => {
+                    this.mentionQuery = val;
+                  })
+                  .onSubmit(() => {
+                    this.runMentionSearch();
+                  })
+
+                Button(this.mentionSearching ? '搜索中' : '搜索')
+                  .fontSize(12)
+                  .height(38)
+                  .backgroundColor(getTheme(this.isDark).accentSolid)
+                  .fontColor(Color.White)
+                  .enabled(!this.mentionSearching)
+                  .onClick(() => {
+                    this.runMentionSearch();
+                  })
+              }
+              .width('100%')
+
+              if (this.mentionSearching) {
+                Row({ space: 8 }) {
+                  LoadingProgress()
+                    .width(20)
+                    .height(20)
+                    .color(getTheme(this.isDark).accent)
+                  Text('正在搜索用户...')
+                    .fontSize(12)
+                    .fontColor(getTheme(this.isDark).textSecondary)
+                }
+                .padding({ top: 8, bottom: 8 })
+              } else if (this.mentionResults.length > 0) {
+                List({ space: 6 }) {
+                  ForEach(this.mentionResults, (u: QuickUserItem) => {
+                    ListItem() {
+                      Row({ space: 10 }) {
+                        Text(safeAvatarInitial(u.name))
+                          .width(32)
+                          .height(32)
+                          .borderRadius(16)
+                          .backgroundColor(getTheme(this.isDark).accentBg)
+                          .fontColor(getTheme(this.isDark).accent)
+                          .fontSize(13)
+                          .fontWeight(FontWeight.Medium)
+                          .textAlign(TextAlign.Center)
+                        Column({ space: 2 }) {
+                          Text(u.name)
+                            .fontSize(14)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(getTheme(this.isDark).textPrimary)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          Text(`UID ${u.uid}`)
+                            .fontSize(11)
+                            .fontColor(getTheme(this.isDark).textMuted)
+                        }
+                        .layoutWeight(1)
+                        .alignItems(HorizontalAlign.Start)
+                      }
+                      .width('100%')
+                      .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+                      .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                      .borderRadius(8)
+                      .onClick(() => {
+                        this.pickMentionUser(u);
+                      })
+                    }
+                  }, (u: QuickUserItem) => `m_${u.uid}_${u.name}`)
+                }
+                .width('100%')
+                .constraintSize({ maxHeight: 240 })
+              } else if (this.mentionSearchHint.length > 0) {
+                Text(this.mentionSearchHint)
+                  .fontSize(12)
+                  .fontColor(getTheme(this.isDark).textMuted)
+                  .padding({ top: 6, bottom: 6 })
+              }
+            }
+            .width('88%')
+            .constraintSize({ maxWidth: 420 })
+            .padding(16)
+            .backgroundColor(getTheme(this.isDark).cardBg)
+            .borderRadius(14)
+            .alignItems(HorizontalAlign.Start)
+            .onClick(() => {
+            })
+          }
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#80000000')
+          .justifyContent(FlexAlign.Center)
+          .onClick(() => {
+            this.showMentionModal = false;
+          })
+        }
+
+        if (this.showLossConfirmModal) {
+          Column() {
+            Column({ space: 12 }) {
+              Text('确认保存编辑')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(getTheme(this.isDark).textPrimary)
+              Text(`原帖包含 ${this.editLossWarnings.join('、')}，保存后这些特殊样式或节点可能无法保留。是否仍要提交保存？`)
+                .fontSize(13)
+                .lineHeight(20)
+                .fontColor(getTheme(this.isDark).textSecondary)
+              Row({ space: 10 }) {
+                Button('再想想')
+                  .fontSize(13)
+                  .height(36)
+                  .layoutWeight(1)
+                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                  .fontColor(getTheme(this.isDark).textSecondary)
+                  .onClick(() => {
+                    this.showLossConfirmModal = false;
+                  })
+                Button('确认保存')
+                  .fontSize(13)
+                  .height(36)
+                  .layoutWeight(1)
+                  .backgroundColor(getTheme(this.isDark).dangerBg)
+                  .fontColor(getTheme(this.isDark).dangerText)
+                  .onClick(() => {
+                    this.showLossConfirmModal = false;
+                    this.submit();
+                  })
+              }
+              .width('100%')
+            }
+            .width('86%')
+            .constraintSize({ maxWidth: 400 })
+            .padding(16)
+            .backgroundColor(getTheme(this.isDark).cardBg)
+            .borderRadius(14)
+            .alignItems(HorizontalAlign.Start)
+            .onClick(() => {
+            })
+          }
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#80000000')
+          .justifyContent(FlexAlign.Center)
+          .onClick(() => {
+            this.showLossConfirmModal = false;
+          })
+        }
+
+        if (this.showLeaveConfirmModal) {
+          Column() {
+            Column({ space: 12 }) {
+              Text(this.mode === 'edit' ? '放弃未保存的修改？' : '图片仍在上传中')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(getTheme(this.isDark).textPrimary)
+              Text(
+                this.mode === 'edit'
+                  ? '编辑内容尚未提交保存，退出将丢失当前修改。'
+                  : '当前有图片仍在上传中，离开后未上传完成的图片不会被保存。'
+              )
+                .fontSize(13)
+                .lineHeight(20)
+                .fontColor(getTheme(this.isDark).textSecondary)
+              Row({ space: 10 }) {
+                Button('继续编辑')
+                  .fontSize(13)
+                  .height(36)
+                  .layoutWeight(1)
+                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                  .fontColor(getTheme(this.isDark).textSecondary)
+                  .onClick(() => {
+                    this.showLeaveConfirmModal = false;
+                  })
+                Button('确定退出')
+                  .fontSize(13)
+                  .height(36)
+                  .layoutWeight(1)
+                  .backgroundColor(getTheme(this.isDark).dangerBg)
+                  .fontColor(getTheme(this.isDark).dangerText)
+                  .onClick(() => {
+                    this.showLeaveConfirmModal = false;
+                    AppNavigator.getInstance().pop();
+                  })
+              }
+              .width('100%')
+            }
+            .width('86%')
+            .constraintSize({ maxWidth: 400 })
+            .padding(16)
+            .backgroundColor(getTheme(this.isDark).cardBg)
+            .borderRadius(14)
+            .alignItems(HorizontalAlign.Start)
+            .onClick(() => {
+            })
+          }
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#80000000')
+          .justifyContent(FlexAlign.Center)
+          .onClick(() => {
+            this.showLeaveConfirmModal = false;
+          })
+        }
+
+        if (this.activeLinkUrl.length > 0) {
+          LinkActionDialog({
+            url: this.activeLinkUrl,
+            onClose: () => {
+              this.activeLinkUrl = '';
+            }
+          })
+        }
 
         if (this.showImageViewer) {
           ImageViewerOverlay({
@@ -896,13 +1586,6 @@ export struct ComposePage {
         this.editPid = params.editPid === undefined ? '' : params.editPid;
         this.isPrimaryPost = params.isPrimaryPost === undefined ? false : params.isPrimaryPost;
       }
-      if (this.mode === 'new') {
-        this.draftKey = DraftPrefs.buildNewThreadDraftKey(this.fid);
-      } else if (this.mode === 'reply') {
-        this.draftKey = DraftPrefs.buildReplyDraftKey(this.tid, this.quotePid);
-      } else {
-        this.draftKey = '';
-      }
       this.bootstrap();
     })
     .onShown(() => {
@@ -914,8 +1597,27 @@ export struct ComposePage {
       }
     })
     .onBackPressed(() => {
+      if (this.submitting) {
+        return true;
+      }
       if (this.showImageViewer) {
         this.showImageViewer = false;
+        return true;
+      }
+      if (this.activeLinkUrl.length > 0) {
+        this.activeLinkUrl = '';
+        return true;
+      }
+      if (this.showMentionModal) {
+        this.showMentionModal = false;
+        return true;
+      }
+      if (this.showLossConfirmModal) {
+        this.showLossConfirmModal = false;
+        return true;
+      }
+      if (this.showLeaveConfirmModal) {
+        this.showLeaveConfirmModal = false;
         return true;
       }
       if (this.showEmotionPicker) {
@@ -924,6 +1626,11 @@ export struct ComposePage {
       }
       if (this.previewMode) {
         this.previewMode = false;
+        return true;
+      }
+      if (this.hasUnsavedChanges()) {
+        this.hideKeyboard();
+        this.showLeaveConfirmModal = true;
         return true;
       }
       return false;

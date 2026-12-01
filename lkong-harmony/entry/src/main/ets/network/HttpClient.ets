@@ -1,6 +1,7 @@
 import { http } from '@kit.NetworkKit';
 import { ApiError, ErrorKind } from '../model/Models';
 import { CookieStore } from '../store/CookieStore';
+import { AppConfig } from '../utils/AppConfig';
 
 /**
  * 单例 HTTP 客户端，服务 GraphQL API、官方图床上传与官方图片下载。
@@ -8,22 +9,26 @@ import { CookieStore } from '../store/CookieStore';
  * 安全约束：
  * 1. postJson 只允许 https://api.lkong.com/api；uploadImage 只允许 https://images.lkong.com/upload；
  *    downloadImage 只允许 https://images.lkong.com/ 与 https://image.lkong.com/ 且不携带 Cookie；
- * 2. GraphQL 与上传请求严格串行并保持至少 800ms 间隔，避免短时间内高频访问；
- * 3. Cookie 只放在请求头里，不写入日志；
- * 4. 账号密码只用于登录请求的请求体，不写入本地存储。
+ * 2. GraphQL 与上传请求采用链式排队节流并保持至少 800ms 间隔，防止时钟回拨卡死；
+ * 3. 禁用 NetworkKit 自动 Cookie 罐，统一以 CookieStore 为单一会话源，避免退出登录残留；
+ * 4. 账号密码只用于登录请求体，不写入本地存储或日志。
  */
 
-const API_URL = 'https://api.lkong.com/api';
-const UPLOAD_URL = 'https://images.lkong.com/upload';
 const MIN_INTERVAL_MS = 800;
+const MAX_IMAGE_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
-  '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 LkongHarmony/1.0';
+  '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 LkongHarmony/' + AppConfig.APP_VERSION;
 
 export interface HttpJsonResponse {
   body: string;
   cookies: string;
   statusCode: number;
+}
+
+export interface HttpPostOptions {
+  skipAuthCookie?: boolean;
+  shouldContinue?: () => boolean;
 }
 
 export class HttpClient {
@@ -36,26 +41,31 @@ export class HttpClient {
   }
 
   /**
-   * GraphQL 请求统一走这里。密码只在 payload 中短暂存在，不落盘。
-   *
-   * 注意：HTTP 非 200 时也返回 body，交由 GraphqlClient 解析 GraphQL errors。
-   * 例如未登录访问 ViewForumPage 会返回 HTTP 500 + {"errors":[...]}。
+   * 判定给定图片 URL 是否允许通过官方白名单下载保存。
    */
-  async postJson(url: string, payload: string): Promise<HttpJsonResponse> {
-    this.assertAllowedApiUrl(url);
-    await this.waitForSlot();
+  isAllowedImageDownloadUrl(url: string): boolean {
+    return normalizeAllowedImageUrl(url).length > 0;
+  }
 
-    const header = this.buildCommonHeader();
+  /**
+   * GraphQL 请求统一走这里。密码只在 payload 中短暂存在，不落盘。
+   * 注意：HTTP 非 200 时也返回 body，交由 GraphqlClient 解析 GraphQL errors。
+   */
+  async postJson(url: string, payload: string, options?: HttpPostOptions): Promise<HttpJsonResponse> {
+    this.assertAllowedApiUrl(url);
+    const shouldContinue = options !== undefined ? options.shouldContinue : undefined;
+    if (shouldContinue !== undefined && !shouldContinue()) {
+      throw new ApiError(ErrorKind.CANCELLED, '请求已取消。');
+    }
+
+    await this.waitForSlot(shouldContinue);
+
+    const skipCookie = options !== undefined && options.skipAuthCookie === true;
+    const header = this.buildCommonHeader(skipCookie);
     header['Accept'] = '*/*';
     header['Content-Type'] = 'application/json';
 
     const request = http.createHttp();
-    try {
-      request.enableAutoCookie(true);
-    } catch (error) {
-      // 旧运行时可能不支持自动 Cookie；下面的 Set-Cookie 解析仍然有效。
-    }
-
     try {
       const response = await request.request(url, {
         method: http.RequestMethod.POST,
@@ -67,18 +77,20 @@ export class HttpClient {
         usingCache: false
       });
 
-      /**
-       * 龙空登录成功后通过 Set-Cookie 返回 EGG_SESS。
-       * 部分 HarmonyOS 版本的 response.cookies 为空，因此这里再从响应头兜底提取。
-       */
-      let cookies = response.cookies;
+      // 优先使用本次响应头 Set-Cookie（含滚动续期/登录新会话），再拼接 response.cookies 兜底
       const setCookie = extractSetCookie(response.header);
-      if (setCookie.length > 0) {
-        cookies = cookies.length > 0 ? `${cookies}; ${setCookie}` : setCookie;
+      const rawRespCookies = typeof response.cookies === 'string' ? response.cookies : '';
+      let cookies = '';
+      if (setCookie.length > 0 && rawRespCookies.length > 0) {
+        cookies = `${setCookie}; ${rawRespCookies}`;
+      } else if (setCookie.length > 0) {
+        cookies = setCookie;
+      } else {
+        cookies = rawRespCookies;
       }
 
       const result: HttpJsonResponse = {
-        body: response.result as string,
+        body: typeof response.result === 'string' ? response.result : '',
         cookies: cookies,
         statusCode: response.responseCode as number
       };
@@ -87,7 +99,7 @@ export class HttpClient {
       if (error instanceof ApiError) {
         throw error;
       }
-      throw new ApiError(ErrorKind.NETWORK, '网络请求失败，请检查网络连接后重试。');
+      throw new ApiError(ErrorKind.NETWORK, buildNetworkErrorText('网络请求失败，请检查网络连接后重试。', error));
     } finally {
       request.destroy();
     }
@@ -97,15 +109,19 @@ export class HttpClient {
     url: string,
     data: ArrayBuffer,
     fileName: string,
-    contentType: string
+    contentType: string,
+    shouldContinue?: () => boolean
   ): Promise<HttpJsonResponse> {
     this.assertAllowedUploadUrl(url);
     if (!CookieStore.getInstance().hasCookie()) {
       throw new ApiError(ErrorKind.AUTH, '请先登录后再上传图片。');
     }
-    await this.waitForSlot();
+    if (shouldContinue !== undefined && !shouldContinue()) {
+      throw new ApiError(ErrorKind.CANCELLED, '上传已取消。');
+    }
+    await this.waitForSlot(shouldContinue);
 
-    const header = this.buildCommonHeader();
+    const header = this.buildCommonHeader(false);
     header['Accept'] = '*/*';
     header['Content-Type'] = 'multipart/form-data';
 
@@ -130,7 +146,7 @@ export class HttpClient {
       });
 
       const result: HttpJsonResponse = {
-        body: response.result as string,
+        body: typeof response.result === 'string' ? response.result : '',
         cookies: '',
         statusCode: response.responseCode as number
       };
@@ -139,7 +155,7 @@ export class HttpClient {
       if (error instanceof ApiError) {
         throw error;
       }
-      throw new ApiError(ErrorKind.NETWORK, '图片上传失败，请检查网络连接后重试。');
+      throw new ApiError(ErrorKind.NETWORK, buildNetworkErrorText('图片上传失败，请检查网络连接后重试。', error));
     } finally {
       request.destroy();
     }
@@ -147,9 +163,13 @@ export class HttpClient {
 
   /**
    * 仅用于保存图片到相册时下载官方静态图片，严格限制域名白名单且绝不携带 Cookie。
+   * 放开 maxLimit 至 20MB 以支持保存超过默认 5MB 上限的高清原图与 GIF 动图。
    */
   async downloadImage(url: string): Promise<ArrayBuffer> {
-    this.assertAllowedImageUrl(url);
+    const safeUrl = normalizeAllowedImageUrl(url);
+    if (safeUrl.length === 0) {
+      throw new ApiError(ErrorKind.UNKNOWN, '图片地址不在官方域名白名单内。');
+    }
 
     const header: Record<string, string> = {
       'User-Agent': USER_AGENT,
@@ -159,12 +179,13 @@ export class HttpClient {
 
     const request = http.createHttp();
     try {
-      const response = await request.request(url, {
+      const response = await request.request(safeUrl, {
         method: http.RequestMethod.GET,
         header: header,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: 15000,
         readTimeout: 30000,
+        maxLimit: MAX_IMAGE_DOWNLOAD_BYTES,
         usingCache: true
       });
       const statusCode = response.responseCode as number;
@@ -183,49 +204,45 @@ export class HttpClient {
       if (error instanceof ApiError) {
         throw error;
       }
-      throw new ApiError(ErrorKind.NETWORK, '图片下载失败，请检查网络连接后重试。');
+      throw new ApiError(ErrorKind.NETWORK, buildNetworkErrorText('图片下载失败，请检查网络连接后重试。', error));
     } finally {
       request.destroy();
     }
   }
 
-  private buildCommonHeader(): Record<string, string> {
+  private buildCommonHeader(skipCookie: boolean): Record<string, string> {
     const header: Record<string, string> = {
       'User-Agent': USER_AGENT,
       'Accept-Language': 'zh-CN,zh;q=0.9',
       'Referer': 'https://www.lkong.com/'
     };
-    const cookie = CookieStore.getInstance().getCookie();
-    if (cookie.length > 0) {
-      header['Cookie'] = cookie;
+    if (!skipCookie) {
+      const cookie = CookieStore.getInstance().getCookie();
+      if (cookie.length > 0) {
+        header['Cookie'] = cookie;
+      }
     }
     return header;
   }
 
   private assertAllowedApiUrl(url: string): void {
-    if (url !== API_URL) {
+    if (url !== AppConfig.API_URL) {
       throw new ApiError(ErrorKind.UNKNOWN, '接口请求域名不在白名单内。');
     }
   }
 
   private assertAllowedUploadUrl(url: string): void {
-    if (url !== UPLOAD_URL) {
+    if (url !== AppConfig.UPLOAD_URL) {
       throw new ApiError(ErrorKind.UNKNOWN, '上传地址不在白名单内。');
     }
   }
 
-  private assertAllowedImageUrl(url: string): void {
-    const normalized = url.trim().toLowerCase();
-    if (!normalized.startsWith('https://images.lkong.com/') &&
-      !normalized.startsWith('https://image.lkong.com/')) {
-      throw new ApiError(ErrorKind.UNKNOWN, '图片地址不在官方域名白名单内。');
-    }
-  }
-
   /**
-   * 严格串行排队节流：通过 Promise 链锁确保并发调用也保持至少 800ms 间隔。
+   * 链式排队节流：通过 Promise 链锁确保并发调用也保持至少 800ms 间隔。
+   * 对等待时间做 [0, MIN_INTERVAL_MS] 钳制，防止系统时间回拨导致请求永久挂起；
+   * 若排队期间调用方已退页取消，直接跳出不占用节流槽位。
    */
-  private async waitForSlot(): Promise<void> {
+  private async waitForSlot(shouldContinue?: () => boolean): Promise<void> {
     const previous = this.queueTail;
     let release: () => void = () => {
     };
@@ -234,8 +251,15 @@ export class HttpClient {
     });
     await previous;
     try {
+      if (shouldContinue !== undefined && !shouldContinue()) {
+        throw new ApiError(ErrorKind.CANCELLED, '请求已取消。');
+      }
       const now = Date.now();
-      const wait = MIN_INTERVAL_MS - (now - this.lastRequestAt);
+      const elapsed = now - this.lastRequestAt;
+      let wait = 0;
+      if (this.lastRequestAt > 0 && elapsed >= 0 && elapsed < MIN_INTERVAL_MS) {
+        wait = MIN_INTERVAL_MS - elapsed;
+      }
       if (wait > 0) {
         await new Promise<void>((resolve) => {
           setTimeout(() => {
@@ -243,11 +267,45 @@ export class HttpClient {
           }, wait);
         });
       }
+      if (shouldContinue !== undefined && !shouldContinue()) {
+        throw new ApiError(ErrorKind.CANCELLED, '请求已取消。');
+      }
       this.lastRequestAt = Date.now();
     } finally {
       release();
     }
   }
+}
+
+function normalizeAllowedImageUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('https://images.lkong.com/') || lower.startsWith('https://image.lkong.com/')) {
+    return trimmed;
+  }
+  if (lower.startsWith('http://images.lkong.com/')) {
+    return 'https://images.lkong.com/' + trimmed.substring('http://images.lkong.com/'.length);
+  }
+  if (lower.startsWith('http://image.lkong.com/')) {
+    return 'https://image.lkong.com/' + trimmed.substring('http://image.lkong.com/'.length);
+  }
+  return '';
+}
+
+function buildNetworkErrorText(fallback: string, error: Object): string {
+  try {
+    const rec = error as Record<string, Object>;
+    const code = typeof rec['code'] === 'number' ? (rec['code'] as number) : 0;
+    if (code > 0) {
+      return `${fallback}（错误码 ${code}）`;
+    }
+  } catch (e) {
+    // 忽略异常提取失败。
+  }
+  return fallback;
 }
 
 /**

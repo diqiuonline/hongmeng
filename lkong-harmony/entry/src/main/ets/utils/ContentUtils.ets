@@ -7,53 +7,74 @@ import {
   pickObject,
   pickString
 } from '../network/JsonUtils';
-
-const IMAGE_BASE_URL = 'https://images.lkong.com/images/';
-const EMOTION_BASE_URL = 'https://image.lkong.com/bq/em';
+import { AppConfig } from './AppConfig';
+import { decodeHtmlEntities, stripKnownHtmlTags } from './AvatarUtils';
 
 /**
- * 帖子正文渲染。
- *
- * 龙空新帖的 content 不是 HTML，而是编辑器 JSON，例如：
- * [{"type":"paragraph","text":"..."}]
- * 或 ProseMirror/TipTap 结构：
- * {"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"..."}]}]}
- *
- * 这里把常见节点转成可读纯文本；旧帖如果仍是 HTML，则回退到 stripHtml。
+ * 帖子正文解析与渲染：
+ * 兼容龙空 Slate JSON、ProseMirror/TipTap JSON（含二次字符串转义）与旧帖 HTML。
+ * 支持段落、标题、引用、代码块、分割线、列表、行内样式、动态表情、图片、投票与视频。
  */
+
+interface JsonParseAttempt {
+  ok: boolean;
+  value: Object | null;
+}
+
+function emptyJsonAttempt(): JsonParseAttempt {
+  const res: JsonParseAttempt = { ok: false, value: null };
+  return res;
+}
+
+function tryParseEditorJson(raw: string): JsonParseAttempt {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return emptyJsonAttempt();
+  }
+  const firstChar = trimmed.charAt(0);
+  if (firstChar !== '[' && firstChar !== '{' && firstChar !== '"') {
+    return emptyJsonAttempt();
+  }
+  try {
+    let parsed = JSON.parse(trimmed) as Object;
+    // 支持最多两层字符串转义的 JSON（例如 "\"[{\\\"type\\\":...}]\""）
+    if (typeof parsed === 'string') {
+      const inner = (parsed as string).trim();
+      if (inner.startsWith('[') || inner.startsWith('{')) {
+        parsed = JSON.parse(inner) as Object;
+      } else {
+        return emptyJsonAttempt();
+      }
+    }
+    if (parsed !== null && parsed !== undefined && typeof parsed === 'object') {
+      const res: JsonParseAttempt = { ok: true, value: parsed };
+      return res;
+    }
+  } catch (error) {
+    // 非合法 JSON，交由 HTML 回退处理。
+  }
+  return emptyJsonAttempt();
+}
 
 export function renderPostContent(raw: string): string {
   if (raw.length === 0) {
     return '（无内容）';
   }
 
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
-    try {
-      let parsed = JSON.parse(trimmed) as Object;
-      // 有些接口会把 JSON 再包一层字符串。
-      if (typeof parsed === 'string') {
-        const inner = (parsed as string).trim();
-        if (inner.startsWith('[') || inner.startsWith('{')) {
-          parsed = JSON.parse(inner) as Object;
-        }
-      }
-
-      let text = renderJson(parsed).trim();
-      if (text.length === 0) {
-        const values: string[] = [];
-        collectTextValues(parsed, values);
-        text = values.join('\n').trim();
-      }
-      if (text.length > 0) {
-        return text.replace(/\n{3,}/g, '\n\n');
-      }
-    } catch (error) {
-      // JSON 解析失败时按 HTML 处理。
+  const attempt = tryParseEditorJson(raw);
+  if (attempt.ok && attempt.value !== null) {
+    let text = renderJson(attempt.value).trim();
+    if (text.length === 0) {
+      const values: string[] = [];
+      collectTextValues(attempt.value, values);
+      text = values.join('\n').trim();
     }
+    // 已成功解析为编辑器 JSON，即使内容为空也绝不把原始 JSON 泄漏给用户
+    return text.length > 0 ? text.replace(/\n{3,}/g, '\n\n') : '（无内容）';
   }
 
-  return stripHtml(raw);
+  const plain = stripHtml(raw);
+  return plain.length > 0 ? plain : '（无内容）';
 }
 
 function renderJson(value: Object): string {
@@ -78,7 +99,7 @@ function renderJson(value: Object): string {
     return value ? 'true' : 'false';
   }
 
-  const node = value as Record<string, Object>;
+  const node = asRecord(value);
   const type = pickString(node, ['type']);
   const text = pickString(node, ['text']);
   const attrs = asRecord(node['attrs']);
@@ -91,26 +112,52 @@ function renderJson(value: Object): string {
     return '\n';
   }
   if (type === 'image') {
-    const alt = pickString(attrs, ['alt', 'title']);
+    let alt = pickString(node, ['alt', 'title']);
+    if (alt.length === 0) {
+      alt = pickString(attrs, ['alt', 'title']);
+    }
     return `${alt.length > 0 ? `[图片：${alt}]` : '[图片]'}\n`;
   }
   if (type === 'mention') {
-    const label = pickString(attrs, ['label', 'name', 'id']);
+    let label = pickString(node, ['name', 'label', 'uid', 'id']);
+    if (label.length === 0) {
+      label = pickString(attrs, ['label', 'name', 'uid', 'id']);
+    }
     return label.length > 0 ? `@${label}` : '@某人';
   }
   if (type === 'emoji' || type === 'emotion') {
-    const label = pickString(attrs, ['name', 'code', 'emoji']);
+    let label = pickString(node, ['name', 'code', 'emoji']);
+    if (label.length === 0) {
+      label = pickString(attrs, ['name', 'code', 'emoji']);
+    }
     return label.length > 0 ? label : '[表情]';
   }
-  if (type === 'horizontalRule' || type === 'horizontal_rule') {
+  if (type === 'divider' || type === 'horizontalRule' || type === 'horizontal_rule') {
     return '\n---\n';
+  }
+  if (type === 'video') {
+    return '[视频]\n';
+  }
+  if (type === 'poll') {
+    return '[投票]\n';
+  }
+  if (type === 'link') {
+    const linkText = children.length > 0 ? renderChildren(children) : text;
+    if (linkText.trim().length > 0) {
+      return linkText;
+    }
+    let url = pickString(node, ['url', 'href']);
+    if (url.length === 0) {
+      url = pickString(attrs, ['url', 'href']);
+    }
+    return url;
   }
 
   const content = children.length > 0 ? renderChildren(children) : text;
 
   if (type === 'paragraph' || type === 'heading' ||
     type === 'heading-one' || type === 'heading-two' || type === 'heading-three' ||
-    type === 'codeBlock' || type === 'code_block') {
+    type === 'code-block' || type === 'codeBlock' || type === 'code_block') {
     return content + '\n';
   }
   if (type === 'blockquote' || type === 'block-quote') {
@@ -121,14 +168,14 @@ function renderJson(value: Object): string {
     }
     return quoted.join('\n') + '\n';
   }
-  if (type === 'bulletList' || type === 'bullet_list') {
+  if (type === 'bulleted-list' || type === 'bulletList' || type === 'bullet_list') {
     const lines: string[] = [];
     for (const item of children) {
       lines.push(`• ${renderListItem(item)}`);
     }
     return lines.join('\n') + '\n';
   }
-  if (type === 'orderedList' || type === 'ordered_list') {
+  if (type === 'numbered-list' || type === 'orderedList' || type === 'ordered_list') {
     const lines: string[] = [];
     let index = 1;
     for (const item of children) {
@@ -137,7 +184,7 @@ function renderJson(value: Object): string {
     }
     return lines.join('\n') + '\n';
   }
-  if (type === 'listItem' || type === 'list_item') {
+  if (type === 'list-item' || type === 'listItem' || type === 'list_item') {
     return renderListItem(value);
   }
   if (type === 'doc' || children.length > 0) {
@@ -164,9 +211,6 @@ function renderListItem(item: Object): string {
   return text.replace(/\n/g, '\n  ');
 }
 
-/**
- * 兜底：递归收集所有 text 字段，避免未知节点类型导致整段内容不可读。
- */
 function collectTextValues(value: Object, output: string[]): void {
   if (value === null || value === undefined) {
     return;
@@ -213,25 +257,11 @@ export function stripHtml(html: string): string {
 
   let text = html;
   text = text.replace(/<br\s*\/?>/gi, '\n');
-  text = text.replace(/<\/p>/gi, '\n');
-  text = text.replace(/<[^>]+>/g, '');
-  text = text.replace(/&nbsp;/g, ' ');
-  text = text.replace(/&lt;/g, '<');
-  text = text.replace(/&gt;/g, '>');
-  text = text.replace(/&quot;/g, '"');
-  text = text.replace(/&#39;/g, "'");
-  text = text.replace(/&amp;/g, '&');
+  text = text.replace(/<\/(?:p|div|blockquote|li|h[1-6])>/gi, '\n');
+  text = stripKnownHtmlTags(text);
+  text = decodeHtmlEntities(text);
   text = text.replace(/\n{3,}/g, '\n\n');
   return text.trim();
-}
-
-export function blockHasEmotion(block: PostBlock): boolean {
-  for (const inline of block.inlines) {
-    if (inline.kind === InlineKind.EMOTION) {
-      return true;
-    }
-  }
-  return false;
 }
 
 interface InlineStyle {
@@ -253,6 +283,17 @@ function emptyStyle(): InlineStyle {
     code: false
   };
   return style;
+}
+
+function isPlainStyle(item: PostInline): boolean {
+  return (
+    item.href.length === 0 &&
+    !item.bold &&
+    !item.italic &&
+    !item.underline &&
+    !item.strike &&
+    !item.code
+  );
 }
 
 function sameStyle(item: PostInline, style: InlineStyle): boolean {
@@ -329,35 +370,23 @@ export function parsePostBlocks(raw: string): PostBlock[] {
     return [createTextParagraph('（无内容）')];
   }
 
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
-    try {
-      let parsed = JSON.parse(trimmed) as Object;
-      if (typeof parsed === 'string') {
-        const inner = (parsed as string).trim();
-        if (inner.startsWith('[') || inner.startsWith('{')) {
-          parsed = JSON.parse(inner) as Object;
-        }
-      }
-
-      const blocks: PostBlock[] = [];
-      const pending: PostInline[] = [];
-      collectJsonBlocks(parsed, blocks, pending, BlockKind.PARAGRAPH, emptyStyle());
-      flushInlines(blocks, pending, BlockKind.PARAGRAPH);
-      if (blocks.length > 0) {
-        return blocks;
-      }
-
-      const values: string[] = [];
-      collectTextValues(parsed, values);
-      const fallback = values.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-      if (fallback.length > 0) {
-        return [createTextParagraph(fallback)];
-      }
-      return [createTextParagraph('（无内容）')];
-    } catch (error) {
-      // JSON 解析失败时按 HTML 处理。
+  const attempt = tryParseEditorJson(raw);
+  if (attempt.ok && attempt.value !== null) {
+    const blocks: PostBlock[] = [];
+    const pending: PostInline[] = [];
+    collectJsonBlocks(attempt.value, blocks, pending, BlockKind.PARAGRAPH, emptyStyle());
+    flushInlines(blocks, pending, BlockKind.PARAGRAPH);
+    if (blocks.length > 0) {
+      return blocks;
     }
+
+    const values: string[] = [];
+    collectTextValues(attempt.value, values);
+    const fallback = values.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    if (fallback.length > 0) {
+      return [createTextParagraph(fallback)];
+    }
+    return [createTextParagraph('（无内容）')];
   }
 
   return parseHtmlToBlocks(raw);
@@ -387,13 +416,42 @@ export function extractImagesFromContent(
 export function extractImagesFromPosts(posts: PostItem[]): ThreadImageItem[] {
   const images: ThreadImageItem[] = [];
   for (const post of posts) {
-    const floorLabel = post.floor.length > 0 ? `${post.floor} 楼` : '楼主';
+    const floorLabel = post.floor.length > 0 ? `${post.floor} 楼` : '回复';
     const postImages = extractImagesFromContent(post.contentHtml, floorLabel, post.authorName, post.pid);
     for (const img of postImages) {
       images.push(img);
     }
   }
   return images;
+}
+
+export function extractPollIdsFromPosts(posts: PostItem[]): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const post of posts) {
+    const blocks = parsePostBlocks(post.contentHtml);
+    for (const blk of blocks) {
+      if (blk.kind === BlockKind.POLL && blk.pollId.length > 0 && !seen.has(blk.pollId)) {
+        seen.add(blk.pollId);
+        ids.push(blk.pollId);
+      }
+    }
+  }
+  return ids;
+}
+
+function createEmptyBlock(kind: string): PostBlock {
+  const block: PostBlock = {
+    kind: kind,
+    inlines: [],
+    imageUrl: '',
+    imageAlt: '',
+    imageWidth: 0,
+    imageHeight: 0,
+    pollId: '',
+    videoUrl: ''
+  };
+  return block;
 }
 
 function createTextInline(text: string, style: InlineStyle): PostInline {
@@ -412,14 +470,8 @@ function createTextInline(text: string, style: InlineStyle): PostInline {
 }
 
 function createTextParagraph(text: string): PostBlock {
-  const block: PostBlock = {
-    kind: BlockKind.PARAGRAPH,
-    inlines: [createTextInline(text, emptyStyle())],
-    imageUrl: '',
-    imageAlt: '',
-    imageWidth: 0,
-    imageHeight: 0
-  };
+  const block = createEmptyBlock(BlockKind.PARAGRAPH);
+  block.inlines = [createTextInline(text, emptyStyle())];
   return block;
 }
 
@@ -453,6 +505,14 @@ function appendEmotionInline(target: PostInline[], url: string, fallbackText: st
   } else {
     appendTextInline(target, fallbackText, emptyStyle());
   }
+}
+
+function totalPendingSize(pending: PostInline[]): number {
+  let total = 0;
+  for (const item of pending) {
+    total += item.kind === InlineKind.EMOTION ? 1 : item.text.length;
+  }
+  return total;
 }
 
 function hasMeaningfulInlines(inlines: PostInline[]): boolean {
@@ -512,14 +572,9 @@ function flushInlines(blocks: PostBlock[], pending: PostInline[], blockKind: str
   if (!hasMeaningfulInlines(copied)) {
     return;
   }
-  blocks.push({
-    kind: blockKind,
-    inlines: copied,
-    imageUrl: '',
-    imageAlt: '',
-    imageWidth: 0,
-    imageHeight: 0
-  });
+  const blk = createEmptyBlock(blockKind);
+  blk.inlines = copied;
+  blocks.push(blk);
 }
 
 function normalizeHttpUrl(rawUrl: string): string {
@@ -530,7 +585,14 @@ function normalizeHttpUrl(rawUrl: string): string {
   if (trimmed.startsWith('//')) {
     return `https:${trimmed}`;
   }
-  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+  if (trimmed.startsWith('https://')) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('http://')) {
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith('http://images.lkong.com/') || lower.startsWith('http://image.lkong.com/')) {
+      return 'https://' + trimmed.substring(7);
+    }
     return trimmed;
   }
   return '';
@@ -542,7 +604,7 @@ function resolveImageUrl(node: Record<string, Object>, attrs: Record<string, Obj
     imageKey = pickString(attrs, ['imageKey']);
   }
   if (imageKey.length > 0) {
-    return `${IMAGE_BASE_URL}${imageKey}.jpg`;
+    return `${AppConfig.IMAGE_BASE_URL}${imageKey}.jpg`;
   }
   let url = pickString(node, ['url', 'src']);
   if (url.length === 0) {
@@ -557,7 +619,7 @@ function resolveEmotionUrl(node: Record<string, Object>, attrs: Record<string, O
     id = pickString(attrs, ['id']);
   }
   if (id.length > 0) {
-    return `${EMOTION_BASE_URL}${id}.gif`;
+    return `${AppConfig.EMOTION_BASE_URL}${id}.gif`;
   }
   let url = pickString(node, ['url', 'src']);
   if (url.length === 0) {
@@ -596,7 +658,7 @@ function collectJsonBlocks(
     return;
   }
 
-  const node = value as Record<string, Object>;
+  const node = asRecord(value);
   const type = pickString(node, ['type']);
   const text = pickString(node, ['text']);
   const attrs = asRecord(node['attrs']);
@@ -619,14 +681,12 @@ function collectJsonBlocks(
       if (height <= 0) {
         height = pickNumber(attrs, ['height']);
       }
-      blocks.push({
-        kind: BlockKind.IMAGE,
-        inlines: [],
-        imageUrl: url,
-        imageAlt: alt,
-        imageWidth: width,
-        imageHeight: height
-      });
+      const imgBlk = createEmptyBlock(BlockKind.IMAGE);
+      imgBlk.imageUrl = url;
+      imgBlk.imageAlt = alt;
+      imgBlk.imageWidth = width;
+      imgBlk.imageHeight = height;
+      blocks.push(imgBlk);
     } else {
       appendTextInline(pending, alt.length > 0 ? `[图片：${alt}]` : '[图片]', emptyStyle());
       flushInlines(blocks, pending, blockKind);
@@ -657,21 +717,21 @@ function collectJsonBlocks(
   if (type === 'mention') {
     let label = pickString(node, ['name', 'label', 'uid', 'id']);
     if (label.length === 0) {
-      label = pickString(attrs, ['name', 'label', 'uid', 'id']);
+      label = pickString(attrs, ['label', 'name', 'uid', 'id']);
     }
     appendTextInline(pending, label.length > 0 ? `@${label}` : '@某人', nextStyle);
     return;
   }
 
   if (type === 'link') {
-    const beforeCount = pending.length;
+    const beforeSize = totalPendingSize(pending);
     const beforeBlocks = blocks.length;
     if (children.length > 0) {
       for (const child of children) {
         collectJsonBlocks(child, blocks, pending, blockKind, nextStyle);
       }
     }
-    if (pending.length === beforeCount && blocks.length === beforeBlocks) {
+    if (totalPendingSize(pending) === beforeSize && blocks.length === beforeBlocks) {
       let url = pickString(node, ['url', 'href']);
       if (url.length === 0) {
         url = pickString(attrs, ['url', 'href']);
@@ -685,24 +745,42 @@ function collectJsonBlocks(
 
   if (type === 'divider' || type === 'horizontalRule' || type === 'horizontal_rule') {
     flushInlines(blocks, pending, blockKind);
-    blocks.push({
-      kind: BlockKind.DIVIDER,
-      inlines: [],
-      imageUrl: '',
-      imageAlt: '',
-      imageWidth: 0,
-      imageHeight: 0
-    });
+    blocks.push(createEmptyBlock(BlockKind.DIVIDER));
     return;
   }
 
   if (type === 'video') {
-    appendTextInline(pending, '[视频]', style);
+    flushInlines(blocks, pending, blockKind);
+    let videoUrl = pickString(node, ['src', 'url']);
+    if (videoUrl.length === 0) {
+      videoUrl = pickString(attrs, ['src', 'url']);
+    }
+    const normalized = normalizeHttpUrl(videoUrl);
+    if (normalized.length > 0) {
+      const videoBlk = createEmptyBlock(BlockKind.VIDEO);
+      videoBlk.videoUrl = normalized;
+      blocks.push(videoBlk);
+    } else {
+      appendTextInline(pending, '[视频]', style);
+      flushInlines(blocks, pending, blockKind);
+    }
     return;
   }
 
   if (type === 'poll') {
-    appendTextInline(pending, '[投票]', style);
+    flushInlines(blocks, pending, blockKind);
+    let pollId = pickString(node, ['pollid', 'id']);
+    if (pollId.length === 0) {
+      pollId = pickString(attrs, ['pollid', 'id']);
+    }
+    if (pollId.length > 0) {
+      const pollBlk = createEmptyBlock(BlockKind.POLL);
+      pollBlk.pollId = pollId;
+      blocks.push(pollBlk);
+    } else {
+      appendTextInline(pending, '[投票]', style);
+      flushInlines(blocks, pending, blockKind);
+    }
     return;
   }
 
@@ -764,7 +842,10 @@ function collectJsonBlocks(
   }
 
   if (type === 'paragraph') {
-    const targetKind = blockKind === BlockKind.QUOTE ? BlockKind.QUOTE : BlockKind.PARAGRAPH;
+    const targetKind =
+      blockKind === BlockKind.QUOTE || blockKind === BlockKind.CODE_BLOCK || blockKind === BlockKind.HEADING
+        ? blockKind
+        : BlockKind.PARAGRAPH;
     flushInlines(blocks, pending, blockKind);
     if (children.length > 0) {
       for (const child of children) {
@@ -808,7 +889,7 @@ function collectListItemBlocks(
     if (itemBlocks.length > 0) {
       const first = itemBlocks[0];
       if (first.kind === BlockKind.PARAGRAPH || first.kind === BlockKind.QUOTE || first.kind === BlockKind.HEADING) {
-        if (first.inlines.length > 0 && first.inlines[0].kind === InlineKind.TEXT && first.inlines[0].href.length === 0) {
+        if (first.inlines.length > 0 && first.inlines[0].kind === InlineKind.TEXT && isPlainStyle(first.inlines[0])) {
           first.inlines[0].text = prefix + first.inlines[0].text;
         } else {
           first.inlines.unshift(createTextInline(prefix, emptyStyle()));
@@ -824,6 +905,26 @@ function collectListItemBlocks(
   }
 }
 
+function appendHtmlImageTag(attrsStr: string, blocks: PostBlock[], pending: PostInline[]): void {
+  const src = normalizeHttpUrl(extractHtmlAttr(attrsStr, 'src'));
+  const alt = extractHtmlAttr(attrsStr, 'alt');
+  const isEmotion = src.includes('/bq/em') ||
+    attrsStr.toLowerCase().includes('emotion') ||
+    attrsStr.toLowerCase().includes('emoji');
+
+  if (src.length > 0 && isEmotion) {
+    appendEmotionInline(pending, src, '[表情]');
+  } else if (src.length > 0) {
+    flushInlines(blocks, pending, BlockKind.PARAGRAPH);
+    const imgBlk = createEmptyBlock(BlockKind.IMAGE);
+    imgBlk.imageUrl = src;
+    imgBlk.imageAlt = alt;
+    blocks.push(imgBlk);
+  } else {
+    appendTextInline(pending, alt.length > 0 ? `[图片：${alt}]` : '[图片]', emptyStyle());
+  }
+}
+
 function parseHtmlToBlocks(html: string): PostBlock[] {
   const blocks: PostBlock[] = [];
   const pending: PostInline[] = [];
@@ -836,32 +937,22 @@ function parseHtmlToBlocks(html: string): PostBlock[] {
     appendHtmlTextChunk(before, blocks, pending);
 
     if (match[1] !== undefined) {
-      const attrsStr = match[1];
-      const src = normalizeHttpUrl(extractHtmlAttr(attrsStr, 'src'));
-      const alt = extractHtmlAttr(attrsStr, 'alt');
-      const isEmotion = src.includes('/bq/em') ||
-        attrsStr.toLowerCase().includes('emotion') ||
-        attrsStr.toLowerCase().includes('emoji');
-
-      if (src.length > 0 && isEmotion) {
-        appendEmotionInline(pending, src, '[表情]');
-      } else if (src.length > 0) {
-        flushInlines(blocks, pending, BlockKind.PARAGRAPH);
-        blocks.push({
-          kind: BlockKind.IMAGE,
-          inlines: [],
-          imageUrl: src,
-          imageAlt: alt,
-          imageWidth: 0,
-          imageHeight: 0
-        });
-      } else {
-        appendTextInline(pending, alt.length > 0 ? `[图片：${alt}]` : '[图片]', emptyStyle());
-      }
+      appendHtmlImageTag(match[1], blocks, pending);
     } else {
       const linkAttrs = match[2] !== undefined ? match[2] : '';
       const linkInner = match[3] !== undefined ? match[3] : '';
       const href = normalizeHttpUrl(extractHtmlAttr(linkAttrs, 'href'));
+
+      // 若 <a> 内部嵌套了 <img>，优先提取图片节点避免丢图
+      const innerImgRegex = /<img\b([^>]*)>/gi;
+      let innerImgMatch: RegExpExecArray | null = innerImgRegex.exec(linkInner);
+      let hadImg = false;
+      while (innerImgMatch !== null) {
+        hadImg = true;
+        appendHtmlImageTag(innerImgMatch[1], blocks, pending);
+        innerImgMatch = innerImgRegex.exec(linkInner);
+      }
+
       const label = stripHtmlPreserveWhitespace(linkInner).trim();
       const linkStyle: InlineStyle = {
         href: href,
@@ -873,7 +964,7 @@ function parseHtmlToBlocks(html: string): PostBlock[] {
       };
       if (label.length > 0) {
         appendTextInline(pending, label, linkStyle);
-      } else if (href.length > 0) {
+      } else if (!hadImg && href.length > 0) {
         appendTextInline(pending, href, linkStyle);
       }
     }
@@ -926,30 +1017,25 @@ function stripHtmlPreserveWhitespace(html: string): string {
   let text = html;
   text = text.replace(/<br\s*\/?>/gi, '\n');
   text = text.replace(/<\/(?:p|div|blockquote|li|h[1-6])>/gi, '\n');
-  text = text.replace(/<[^>]+>/g, '');
-  text = text.replace(/&nbsp;/g, ' ');
-  text = text.replace(/&lt;/g, '<');
-  text = text.replace(/&gt;/g, '>');
-  text = text.replace(/&quot;/g, '"');
-  text = text.replace(/&#39;/g, "'");
-  text = text.replace(/&amp;/g, '&');
+  text = stripKnownHtmlTags(text);
+  text = decodeHtmlEntities(text);
   return text.replace(/\n{3,}/g, '\n\n');
 }
 
 function extractHtmlAttr(attrs: string, name: string): string {
-  const regex = new RegExp(`${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+  const regex = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
   const match = regex.exec(attrs);
   if (match === null) {
     return '';
   }
   if (match[1] !== undefined) {
-    return match[1];
+    return decodeHtmlEntities(match[1]);
   }
   if (match[2] !== undefined) {
-    return match[2];
+    return decodeHtmlEntities(match[2]);
   }
   if (match[3] !== undefined) {
-    return match[3];
+    return decodeHtmlEntities(match[3]);
   }
   return '';
 }

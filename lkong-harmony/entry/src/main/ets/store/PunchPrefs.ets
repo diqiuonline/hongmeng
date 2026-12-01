@@ -14,8 +14,10 @@ const KEY_LAST_AUTO_NOTE = 'last_auto_note';
 export class PunchPrefs {
   private static instance: PunchPrefs = new PunchPrefs();
   private prefs: preferences.Preferences | null = null;
+  private initPromise: Promise<void> | null = null;
   private initialized: boolean = false;
   private autoPunchEnabled: boolean = true;
+  private enabledMutatedInMemory: boolean = false;
   private lastPunchDate: string = '';
   private lastPunchUid: number = 0;
   private lastAutoNote: string = '';
@@ -33,24 +35,38 @@ export class PunchPrefs {
       this.syncAppStorage();
       return;
     }
+    if (this.initPromise !== null) {
+      await this.initPromise;
+      this.syncAppStorage();
+      return;
+    }
+    this.initPromise = this.doInit(context);
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
 
+  private async doInit(context: common.Context): Promise<void> {
     try {
       this.prefs = await preferences.getPreferences(context, { name: PREF_NAME });
       const rawEnabled = await this.prefs.get(KEY_ENABLED, true);
-      if (typeof rawEnabled === 'boolean') {
-        this.autoPunchEnabled = rawEnabled;
-      } else {
-        this.autoPunchEnabled = String(rawEnabled) !== 'false';
+      if (!this.enabledMutatedInMemory) {
+        if (typeof rawEnabled === 'boolean') {
+          this.autoPunchEnabled = rawEnabled;
+        } else {
+          this.autoPunchEnabled = String(rawEnabled) !== 'false';
+        }
       }
       this.lastPunchDate = String(await this.prefs.get(KEY_LAST_PUNCH_DATE, ''));
       const rawUid = Number(await this.prefs.get(KEY_LAST_PUNCH_UID, 0));
       this.lastPunchUid = isNaN(rawUid) ? 0 : rawUid;
       this.lastAutoNote = String(await this.prefs.get(KEY_LAST_AUTO_NOTE, ''));
+      this.initialized = true;
     } catch (error) {
       this.prefs = null;
     }
-
-    this.initialized = true;
     this.syncAppStorage();
   }
 
@@ -59,6 +75,7 @@ export class PunchPrefs {
   }
 
   async setEnabled(enabled: boolean): Promise<void> {
+    this.enabledMutatedInMemory = true;
     this.autoPunchEnabled = enabled;
     this.syncAppStorage();
 
@@ -72,26 +89,14 @@ export class PunchPrefs {
     }
   }
 
-  getLastPunchDate(): string {
-    return this.lastPunchDate;
-  }
-
-  getLastPunchUid(): number {
-    return this.lastPunchUid;
-  }
-
-  getLastAutoNote(): string {
-    return this.lastAutoNote;
-  }
-
   isPunchedTodayForUid(uid: number, today: string): boolean {
-    if (this.lastPunchDate !== today || today.length === 0) {
+    if (today.length === 0 || this.lastPunchDate !== today) {
       return false;
     }
-    if (uid > 0 && this.lastPunchUid > 0 && this.lastPunchUid !== uid) {
+    if (uid <= 0 || this.lastPunchUid <= 0) {
       return false;
     }
-    return true;
+    return this.lastPunchUid === uid;
   }
 
   async recordPunched(uid: number, today: string, note?: string): Promise<void> {

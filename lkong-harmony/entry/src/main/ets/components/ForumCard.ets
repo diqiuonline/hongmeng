@@ -9,7 +9,7 @@ export struct ForumCard {
   @Prop name: string = '';
   @Prop info: string = '';
   @Prop todayPostNum: number = 0;
-  @Prop avatarUrl: string = '';
+  @Prop @Watch('onAvatarUrlChange') avatarUrl: string = '';
   @Prop isPinned: boolean = false;
   @Prop editMode: boolean = false;
   @Prop canMoveUp: boolean = false;
@@ -27,6 +27,10 @@ export struct ForumCard {
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
   @State avatarFailed: boolean = false;
+
+  onAvatarUrlChange(): void {
+    this.avatarFailed = false;
+  }
 
   build() {
     Column({ space: 10 }) {

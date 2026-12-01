@@ -1,19 +1,25 @@
-import { pasteboard } from '@kit.BasicServicesKit';
 import {
   ApiError,
   ErrorKind,
   FavoriteGroupOption,
+  PollItem,
   PostItem,
   PostRateItem,
-  ThreadImageItem
+  ThreadImageItem,
+  ThreadTag
 } from '../model/Models';
 import { LkongApi } from '../network/LkongApi';
+import { BlocklistPrefs } from '../store/BlocklistPrefs';
 import { CookieStore } from '../store/CookieStore';
 import { DisplayPrefs } from '../store/DisplayPrefs';
+import { ReadingHistoryPrefs } from '../store/ReadingHistoryPrefs';
+import { BasicDataSource } from '../components/BasicDataSource';
 import { ImageViewerOverlay } from '../components/ImageViewerOverlay';
+import { LinkActionDialog } from '../components/LinkActionDialog';
 import { PostCard } from '../components/PostCard';
 import { StateView } from '../components/StateView';
 import {
+  KEY_BLOCKLIST_SEQ,
   KEY_THREAD_REFRESH_LOU,
   KEY_THREAD_REFRESH_PID,
   KEY_THREAD_REFRESH_SEQ,
@@ -27,8 +33,11 @@ import {
   ThreadRouteParams,
   UserProfileRouteParams
 } from '../utils/AppRouter';
-import { extractImagesFromPosts } from '../utils/ContentUtils';
-import { LkongLinkKind, parseLkongUrl } from '../utils/LkongLinkUtils';
+import {
+  extractImagesFromPosts,
+  extractPollIdsFromPosts,
+  renderPostContent
+} from '../utils/ContentUtils';
 import { formatTime } from '../utils/TimeUtils';
 import {
   FontSizePreset,
@@ -37,10 +46,11 @@ import {
   KEY_FONT_SIZE,
   KEY_IS_DARK
 } from '../utils/Theme';
-import { getHostContext, showToast } from '../utils/UiUtils';
+import { copyTextToClipboard, getHostContext, showToast } from '../utils/UiUtils';
 
 const POSTS_PER_PAGE: number = 20;
 const RATE_PRESETS: number[] = [1, 5, 10, 50, 100];
+const REPORT_PRESETS: string[] = ['人身攻击/引战', '广告灌水', '违规敏感内容', '剧透/恶意刷屏'];
 const FONT_PRESETS: number[] = [
   FontSizePreset.SMALL,
   FontSizePreset.STANDARD,
@@ -48,9 +58,18 @@ const FONT_PRESETS: number[] = [
   FontSizePreset.XLARGE
 ];
 
+interface PostActionTarget {
+  pid: string;
+  floor: string;
+  authorId: number;
+  authorName: string;
+  contentHtml: string;
+}
+
 /**
- * 帖子详情页：原生列表展示楼层，支持多图滑动缩放看图与保存相册、编辑自己楼层、龙空内链直达、
- * 只看作者、快速跳页、字号快捷调节、引用楼层、评分、云端收藏夹、下拉刷新与回顶。
+ * 帖子详情页：LazyForEach 高性能楼层渲染，支持投票卡片与官方投票提交、只看楼主/任意坛友、
+ * 倒序看帖、跳页与跳楼层号、点引用直达原楼、阅读进度自动续读、复制正文/链接、
+ * 官方举报楼层、拉黑折叠作者、多图看图保存、楼层编辑与云端收藏。
  */
 @Component
 export struct ThreadPage {
@@ -63,32 +82,47 @@ export struct ThreadPage {
   @State replyCount: number = 0;
   @State viewCount: number = 0;
   @State forumName: string = '';
+  @State fid: number = 0;
   @State firstPid: string = '';
   @State isLocked: boolean = false;
+  @State tags: ThreadTag[] = [];
   @State highlightPid: string = '';
-  @State pendingScrollPid: string = '';
   @State page: number = 1;
-  @State posts: PostItem[] = [];
+  @State postsCount: number = 0;
   @State loading: boolean = true;
   @State refreshing: boolean = false;
   @State errorMessage: string = '';
   @State needLogin: boolean = false;
   @State hasMore: boolean = true;
   @State totalPages: number = 1;
-  @State onlyAuthor: boolean = false;
+  @State filterAuthorId: number = 0;
+  @State filterAuthorName: string = '';
+  @State reverseOrder: boolean = false;
   @State showFontBar: boolean = false;
   @State showJumpModal: boolean = false;
+  @State jumpMode: string = 'page';
   @State jumpInput: string = '';
   @State activeLinkUrl: string = '';
   @State currentUserId: number = 0;
   @State showScrollTop: boolean = false;
+  @State resumeProgressPage: number = 0;
+  @State justRatedPid: string = '';
 
-  // 多图全屏看图状态
+  @State polls: PollItem[] = [];
+  @State pollsRevision: number = 0;
+  @State votingPollId: string = '';
+
+  @State moreTarget: PostActionTarget | null = null;
+  @State showReportModal: boolean = false;
+  @State reportTargetPid: string = '';
+  @State reportTargetFloor: string = '';
+  @State reportReason: string = '';
+  @State reportSubmitting: boolean = false;
+
   @State showImageViewer: boolean = false;
   @State previewImages: ThreadImageItem[] = [];
   @State previewIndex: number = 0;
 
-  // 楼层评分弹窗状态
   @State showRateModal: boolean = false;
   @State rateTargetPid: string = '';
   @State rateTargetFloor: string = '';
@@ -97,7 +131,6 @@ export struct ThreadPage {
   @State rateReasonInput: string = '';
   @State rateSubmitting: boolean = false;
 
-  // 云端收藏弹窗状态
   @State showFavoriteModal: boolean = false;
   @State favTargetPid: string = '';
   @State favTargetLabel: string = '';
@@ -113,47 +146,126 @@ export struct ThreadPage {
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
   @StorageProp(KEY_FONT_SIZE) bodyFontSize: number = FontSizePreset.STANDARD;
+  @StorageProp(KEY_BLOCKLIST_SEQ) @Watch('onBlocklistChange') blocklistSeq: number = 0;
+
+  private rawPosts: PostItem[] = [];
+  private displayPosts: PostItem[] = [];
+  private postsDataSource: BasicDataSource<PostItem> = new BasicDataSource<PostItem>();
   private listScroller: Scroller = new Scroller();
+  private pendingScrollPid: string = '';
+  private pendingScrollFloor: number = 0;
+  private initialPageParam: number = 1;
+  private hasExplicitTargetParam: boolean = false;
   private lastRefreshSeq: number = 0;
   private readyHandled: boolean = false;
   private bootstrapped: boolean = false;
+  private disappeared: boolean = false;
+  private requestSeq: number = 0;
+  private loadContentSeq: number = 0;
+
+  aboutToDisappear(): void {
+    this.disappeared = true;
+  }
+
+  onBlocklistChange(): void {
+    this.postsDataSource.notifyDataReload();
+  }
 
   private async bootstrap(): Promise<void> {
     const ctx = getHostContext(this.getUIContext());
     await CookieStore.getInstance().ensureInit(ctx);
     await DisplayPrefs.getInstance().ensureInit(ctx);
-    this.syncCurrentUserId();
+    await BlocklistPrefs.getInstance().ensureInit(ctx);
+    await ReadingHistoryPrefs.getInstance().ensureInit(ctx);
+    if (this.disappeared) {
+      return;
+    }
+    await this.syncCurrentUserId();
+    if (this.disappeared) {
+      return;
+    }
+    if (!this.hasExplicitTargetParam && this.tid > 0) {
+      const saved = ReadingHistoryPrefs.getInstance().getProgress(this.tid);
+      if (saved !== null && saved.page > 1) {
+        this.resumeProgressPage = saved.page;
+      }
+    }
     this.bootstrapped = true;
-    await this.loadPage();
+    await this.loadPage(this.initialPageParam, false, this.pendingScrollPid);
   }
 
-  private syncCurrentUserId(): void {
+  private async syncCurrentUserId(): Promise<void> {
     const cached = LkongApi.getInstance().getCachedCurrentUser();
     if (cached !== null && cached.uid > 0) {
       this.currentUserId = cached.uid;
       return;
     }
     if (CookieStore.getInstance().hasCookie()) {
-      LkongApi.getInstance().ensureCurrentUser().then((me) => {
-        this.currentUserId = me.uid;
-      }).catch(() => {
-      });
+      try {
+        const me = await LkongApi.getInstance().ensureCurrentUser();
+        if (!this.disappeared) {
+          this.currentUserId = me.uid;
+        }
+      } catch (error) {
+        // 忽略。
+      }
     } else {
       this.currentUserId = 0;
     }
   }
 
-  private async loadPage(fromRefresh: boolean = false): Promise<void> {
+  private syncDisplayPosts(source: PostItem[]): void {
+    this.rawPosts = source;
+    const ordered: PostItem[] = [];
+    if (this.reverseOrder) {
+      for (let i = source.length - 1; i >= 0; i--) {
+        ordered.push(source[i]);
+      }
+    } else {
+      for (const p of source) {
+        ordered.push(p);
+      }
+    }
+    this.displayPosts = ordered;
+    this.postsCount = ordered.length;
+    this.postsDataSource.setData(ordered);
+  }
+
+  private async loadPage(targetPage: number, fromRefresh: boolean = false, targetPid: string = ''): Promise<void> {
+    if (this.tid <= 0) {
+      this.loading = false;
+      this.refreshing = false;
+      this.errorMessage = '无效的主题 ID。';
+      return;
+    }
+    const safePage = targetPage < 1 ? 1 : targetPage;
+    const seq = this.requestSeq + 1;
+    this.requestSeq = seq;
     if (!fromRefresh) {
       this.loading = true;
     }
     this.errorMessage = '';
     this.needLogin = false;
-    const targetPid = this.pendingScrollPid;
-    this.pendingScrollPid = '';
+
+    const shouldContinue = (): boolean => !this.disappeared && this.requestSeq === seq;
     try {
-      const filterAuthorId = this.onlyAuthor && this.authorId > 0 ? this.authorId : 0;
-      const data = await LkongApi.getInstance().getThreadDetail(this.tid, this.page, filterAuthorId, targetPid);
+      const data = await LkongApi.getInstance().getThreadDetail(
+        this.tid,
+        safePage,
+        this.filterAuthorId,
+        targetPid,
+        shouldContinue
+      );
+      if (!shouldContinue()) {
+        return;
+      }
+
+      const resolvedPage = targetPid.length > 0 && data.thread.resolvedPage > 0
+        ? data.thread.resolvedPage
+        : safePage;
+      const pageChanged = resolvedPage !== this.page;
+
+      this.page = resolvedPage;
       this.apiTitle = data.thread.title;
       this.authorName = data.thread.authorName;
       if (data.thread.authorId > 0) {
@@ -163,30 +275,76 @@ export struct ThreadPage {
       this.replyCount = data.thread.replyCount;
       this.viewCount = data.thread.viewCount;
       this.forumName = data.thread.forumName;
+      if (data.thread.fid > 0) {
+        this.fid = data.thread.fid;
+      }
       this.isLocked = data.thread.isLocked;
+      this.tags = data.thread.tags;
       if (data.thread.firstPid.length > 0) {
         this.firstPid = data.thread.firstPid;
       }
-      if (targetPid.length > 0 && data.thread.resolvedPage > 0) {
-        this.page = data.thread.resolvedPage;
-      }
-      this.posts = data.posts;
-      if (this.onlyAuthor) {
+
+      if (this.filterAuthorId > 0) {
         this.hasMore = data.posts.length >= POSTS_PER_PAGE;
-        this.totalPages = this.hasMore ? this.page + 1 : this.page;
+        this.totalPages = this.hasMore ? resolvedPage + 1 : resolvedPage;
       } else {
         const estimatedTotalPages = Math.max(1, Math.ceil((data.thread.replyCount + 1) / POSTS_PER_PAGE));
-        this.totalPages = Math.max(estimatedTotalPages, this.page);
+        this.totalPages = Math.max(estimatedTotalPages, resolvedPage);
         if (data.thread.replyCount > 0) {
-          this.hasMore = this.page < estimatedTotalPages;
+          this.hasMore = resolvedPage < estimatedTotalPages;
         } else {
           this.hasMore = data.posts.length >= POSTS_PER_PAGE;
         }
       }
+
+      this.loadContentSeq = this.loadContentSeq + 1;
+      this.polls = [];
+      this.syncDisplayPosts(data.posts);
+
+      if (pageChanged) {
+        this.showScrollTop = false;
+      }
+      if (resolvedPage === this.resumeProgressPage) {
+        this.resumeProgressPage = 0;
+      }
+
+      if (this.filterAuthorId === 0 && !this.reverseOrder && resolvedPage >= 1) {
+        const firstPostPid = data.posts.length > 0 ? data.posts[0].pid : '';
+        ReadingHistoryPrefs.getInstance().record(this.tid, resolvedPage, firstPostPid, this.displayTitle()).catch(() => {
+        });
+      }
+
       if (targetPid.length > 0) {
-        this.scrollToTargetPid(targetPid);
+        if (this.scrollToTargetPid(targetPid)) {
+          this.pendingScrollPid = '';
+        }
+      } else if (this.pendingScrollFloor > 0) {
+        const targetFloor = this.pendingScrollFloor;
+        this.pendingScrollFloor = 0;
+        this.scrollToTargetFloor(targetFloor);
+      } else if (pageChanged) {
+        setTimeout(() => {
+          if (!this.disappeared) {
+            try {
+              this.listScroller.scrollToIndex(0, false);
+            } catch (e) {
+              // 忽略。
+            }
+          }
+        }, 40);
+      }
+
+      const pollIds = extractPollIdsFromPosts(data.posts);
+      if (pollIds.length > 0) {
+        this.fetchPollsForPage(pollIds, seq);
       }
     } catch (error) {
+      if (!shouldContinue()) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.CANCELLED) {
+        return;
+      }
       if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
         this.needLogin = true;
         this.errorMessage = error.message;
@@ -196,29 +354,151 @@ export struct ThreadPage {
         this.errorMessage = '帖子加载失败，请稍后重试。';
       }
     } finally {
-      this.loading = false;
-      this.refreshing = false;
+      if (!this.disappeared && this.requestSeq === seq) {
+        this.loading = false;
+        this.refreshing = false;
+      }
     }
   }
 
-  private scrollToTargetPid(targetPid: string): void {
+  private async fetchPollsForPage(pollIds: string[], seqSnapshot: number): Promise<void> {
+    try {
+      const loaded = await LkongApi.getInstance().getPolls(
+        pollIds,
+        () => !this.disappeared && this.requestSeq === seqSnapshot
+      );
+      if (this.disappeared || this.requestSeq !== seqSnapshot) {
+        return;
+      }
+      this.polls = loaded;
+      this.pollsRevision = this.pollsRevision + 1;
+      this.postsDataSource.notifyDataReload();
+    } catch (error) {
+      // 投票卡片拉取失败不阻塞正文阅读。
+    }
+  }
+
+  private async submitPollVote(pollId: string, selectedIndices: number[]): Promise<void> {
+    if (this.votingPollId.length > 0 || pollId.length === 0 || selectedIndices.length === 0) {
+      return;
+    }
+    if (!CookieStore.getInstance().hasCookie()) {
+      showToast(this.getUIContext(), '请先登录后再参与投票');
+      this.goLogin();
+      return;
+    }
+    this.votingPollId = pollId;
+    this.postsDataSource.notifyDataReload();
+    try {
+      const updated = await LkongApi.getInstance().votePoll(pollId, selectedIndices);
+      if (this.disappeared) {
+        return;
+      }
+      const nextPolls: PollItem[] = [];
+      let replaced = false;
+      for (const p of this.polls) {
+        if (p.pollId === pollId) {
+          nextPolls.push(updated);
+          replaced = true;
+        } else {
+          nextPolls.push(p);
+        }
+      }
+      if (!replaced) {
+        nextPolls.push(updated);
+      }
+      this.polls = nextPolls;
+      this.pollsRevision = this.pollsRevision + 1;
+      this.postsDataSource.notifyDataReload();
+      showToast(this.getUIContext(), '投票成功');
+    } catch (error) {
+      if (this.disappeared) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        showToast(this.getUIContext(), error.message);
+        this.goLogin();
+      } else {
+        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '投票失败，请重试');
+      }
+    } finally {
+      if (!this.disappeared) {
+        this.votingPollId = '';
+        this.postsDataSource.notifyDataReload();
+      }
+    }
+  }
+
+  private headerItemCount(): number {
+    return this.resumeProgressPage > 1 ? 2 : 1;
+  }
+
+  private scrollToTargetPid(targetPid: string): boolean {
     let foundIndex = -1;
-    for (let i = 0; i < this.posts.length; i++) {
-      if (this.posts[i].pid === targetPid) {
+    for (let i = 0; i < this.displayPosts.length; i++) {
+      if (this.displayPosts[i].pid === targetPid) {
         foundIndex = i;
+        break;
+      }
+    }
+    if (foundIndex < 0) {
+      return false;
+    }
+    const listItemIndex = foundIndex + this.headerItemCount();
+    setTimeout(() => {
+      if (this.disappeared) {
+        return;
+      }
+      try {
+        this.listScroller.scrollToIndex(listItemIndex, true, ScrollAlign.CENTER);
+      } catch (error) {
+        // 忽略。
+      }
+    }, 80);
+    return true;
+  }
+
+  private scrollToTargetFloor(targetFloor: number): void {
+    const floorStr = `${targetFloor}`;
+    let foundIndex = -1;
+    for (let i = 0; i < this.displayPosts.length; i++) {
+      if (this.displayPosts[i].floor === floorStr) {
+        foundIndex = i;
+        this.highlightPid = this.displayPosts[i].pid;
         break;
       }
     }
     if (foundIndex < 0) {
       return;
     }
-    const listItemIndex = foundIndex + 1;
+    this.postsDataSource.notifyDataReload();
+    const listItemIndex = foundIndex + this.headerItemCount();
     setTimeout(() => {
+      if (this.disappeared) {
+        return;
+      }
       try {
         this.listScroller.scrollToIndex(listItemIndex, true, ScrollAlign.CENTER);
       } catch (error) {
+        // 忽略。
       }
     }, 80);
+  }
+
+  private handleQuoteJump(quotePid: string): void {
+    if (quotePid.length === 0) {
+      return;
+    }
+    this.highlightPid = quotePid;
+    this.postsDataSource.notifyDataReload();
+    if (this.scrollToTargetPid(quotePid)) {
+      return;
+    }
+    this.filterAuthorId = 0;
+    this.filterAuthorName = '';
+    this.reverseOrder = false;
+    this.pendingScrollPid = quotePid;
+    this.loadPage(1, false, quotePid);
   }
 
   private displayTitle(): string {
@@ -236,15 +516,23 @@ export struct ThreadPage {
     if (uid <= 0) {
       return;
     }
-    const params: UserProfileRouteParams = {
-      uid: uid,
-      name: name
-    };
+    const params: UserProfileRouteParams = { uid: uid, name: name };
     AppNavigator.getInstance().push(Routes.USER_PROFILE, params);
   }
 
+  private openForum(): void {
+    if (this.fid <= 0) {
+      return;
+    }
+    const params: ForumRouteParams = {
+      fid: this.fid,
+      name: this.forumName.length > 0 ? this.forumName : `版块 #${this.fid}`
+    };
+    AppNavigator.getInstance().push(Routes.FORUM, params);
+  }
+
   private openPostImageViewer(postPid: string, clickedUrl: string): void {
-    const allImages = extractImagesFromPosts(this.posts);
+    const allImages = extractImagesFromPosts(this.displayPosts);
     let idx = -1;
     for (let i = 0; i < allImages.length; i++) {
       if (allImages[i].pid === postPid && allImages[i].url === clickedUrl) {
@@ -274,48 +562,128 @@ export struct ThreadPage {
     this.showImageViewer = true;
   }
 
-  private toggleOnlyAuthor(): void {
+  private toggleOnlyThreadAuthor(): void {
     if (this.loading || this.authorId <= 0) {
       return;
     }
-    this.onlyAuthor = !this.onlyAuthor;
-    this.page = 1;
-    this.loadPage();
+    if (this.filterAuthorId === this.authorId) {
+      this.filterAuthorId = 0;
+      this.filterAuthorName = '';
+    } else {
+      this.filterAuthorId = this.authorId;
+      this.filterAuthorName = this.authorName.length > 0 ? this.authorName : '楼主';
+      this.reverseOrder = false;
+    }
+    this.loadPage(1, false);
   }
 
-  private previousPage(): void {
-    if (this.page > 1) {
-      this.page = this.page - 1;
-      this.loadPage();
+  private filterBySpecificUser(uid: number, name: string): void {
+    if (uid <= 0) {
+      return;
+    }
+    this.filterAuthorId = uid;
+    this.filterAuthorName = name.length > 0 ? name : `用户 #${uid}`;
+    this.reverseOrder = false;
+    this.loadPage(1, false);
+  }
+
+  private clearAuthorFilter(): void {
+    if (this.filterAuthorId === 0) {
+      return;
+    }
+    this.filterAuthorId = 0;
+    this.filterAuthorName = '';
+    this.loadPage(1, false);
+  }
+
+  private toggleReverseOrder(): void {
+    if (this.loading) {
+      return;
+    }
+    const nextReverse = !this.reverseOrder;
+    this.reverseOrder = nextReverse;
+    if (nextReverse) {
+      this.filterAuthorId = 0;
+      this.filterAuthorName = '';
+      if (this.totalPages > 1 && this.page !== this.totalPages) {
+        this.loadPage(this.totalPages, false);
+        return;
+      }
+    }
+    this.syncDisplayPosts(this.rawPosts);
+    try {
+      this.listScroller.scrollToIndex(0, false);
+    } catch (e) {
+      // 忽略。
     }
   }
 
-  private nextPage(): void {
-    if (this.hasMore) {
-      this.page = this.page + 1;
-      this.loadPage();
+  private canGoLeftNav(): boolean {
+    if (this.loading) {
+      return false;
     }
+    return this.reverseOrder ? this.page < this.totalPages : this.page > 1;
+  }
+
+  private canGoRightNav(): boolean {
+    if (this.loading) {
+      return false;
+    }
+    return this.reverseOrder ? this.page > 1 : this.hasMore;
+  }
+
+  private goLeftNav(): void {
+    if (!this.canGoLeftNav()) {
+      return;
+    }
+    const target = this.reverseOrder ? this.page + 1 : this.page - 1;
+    this.loadPage(target, false);
+  }
+
+  private goRightNav(): void {
+    if (!this.canGoRightNav()) {
+      return;
+    }
+    const target = this.reverseOrder ? this.page - 1 : this.page + 1;
+    this.loadPage(target, false);
   }
 
   private jumpToPage(target: number): void {
     this.showJumpModal = false;
-    if (target < 1 || (!this.onlyAuthor && target > this.totalPages)) {
+    if (target < 1 || (this.filterAuthorId === 0 && target > this.totalPages)) {
       return;
     }
     if (target !== this.page) {
-      this.page = target;
-      this.loadPage();
+      this.loadPage(target, false);
     }
   }
 
   private submitJumpInput(): void {
     const trimmed = this.jumpInput.trim();
     const parsed = Number(trimmed);
-    if (!/^\d+$/.test(trimmed) || isNaN(parsed) || parsed < 1 || (!this.onlyAuthor && parsed > this.totalPages)) {
-      showToast(
-        this.getUIContext(),
-        this.onlyAuthor ? '请输入大于 0 的页码' : `请输入 1 到 ${this.totalPages} 之间的页码`
-      );
+    if (!/^\d+$/.test(trimmed) || isNaN(parsed) || parsed < 1) {
+      showToast(this.getUIContext(), this.jumpMode === 'floor' ? '请输入大于 0 的楼层号' : '请输入大于 0 的页码');
+      return;
+    }
+    if (this.jumpMode === 'floor') {
+      const targetPage = Math.max(1, Math.ceil(parsed / POSTS_PER_PAGE));
+      if (this.filterAuthorId === 0 && targetPage > this.totalPages) {
+        showToast(this.getUIContext(), `目标楼层超出总页数（约 ${this.totalPages * POSTS_PER_PAGE} 楼内）`);
+        return;
+      }
+      this.showJumpModal = false;
+      this.filterAuthorId = 0;
+      this.filterAuthorName = '';
+      if (targetPage === this.page) {
+        this.scrollToTargetFloor(parsed);
+      } else {
+        this.pendingScrollFloor = parsed;
+        this.loadPage(targetPage, false);
+      }
+      return;
+    }
+    if (this.filterAuthorId === 0 && parsed > this.totalPages) {
+      showToast(this.getUIContext(), `请输入 1 到 ${this.totalPages} 之间的页码`);
       return;
     }
     this.jumpToPage(parsed);
@@ -361,6 +729,8 @@ export struct ThreadPage {
     const isPrimary = (this.firstPid.length > 0 && pid === this.firstPid) || floor === '1';
     const params: ComposeRouteParams = {
       mode: 'edit',
+      fid: this.fid,
+      forumName: this.forumName,
       tid: this.tid,
       threadTitle: this.displayTitle(),
       editPid: pid,
@@ -373,6 +743,10 @@ export struct ThreadPage {
     if (!CookieStore.getInstance().hasCookie()) {
       showToast(this.getUIContext(), '请先登录后再评分');
       this.goLogin();
+      return;
+    }
+    if (this.isLocked) {
+      showToast(this.getUIContext(), '该主题已锁定，暂不能评分');
       return;
     }
     if (pid.length === 0) {
@@ -406,8 +780,11 @@ export struct ThreadPage {
         num,
         this.rateReasonInput.trim()
       );
+      if (this.disappeared) {
+        return;
+      }
       const nextPosts: PostItem[] = [];
-      for (const post of this.posts) {
+      for (const post of this.rawPosts) {
         if (post.pid === this.rateTargetPid) {
           const nextRates: PostRateItem[] = [rateItem];
           for (const existing of post.rates) {
@@ -420,7 +797,6 @@ export struct ThreadPage {
             authorId: post.authorId,
             postTime: post.postTime,
             contentHtml: post.contentHtml,
-            subject: post.subject,
             isAuthor: post.isAuthor,
             quote: post.quote,
             rates: nextRates
@@ -429,10 +805,14 @@ export struct ThreadPage {
           nextPosts.push(post);
         }
       }
-      this.posts = nextPosts;
+      this.justRatedPid = this.rateTargetPid;
+      this.syncDisplayPosts(nextPosts);
       this.showRateModal = false;
       showToast(this.getUIContext(), `评分成功（+${num} 龙币）`);
     } catch (error) {
+      if (this.disappeared) {
+        return;
+      }
       if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
         showToast(this.getUIContext(), error.message);
         this.goLogin();
@@ -441,46 +821,96 @@ export struct ThreadPage {
         showToast(this.getUIContext(), message);
       }
     } finally {
-      this.rateSubmitting = false;
+      if (!this.disappeared) {
+        this.rateSubmitting = false;
+      }
     }
   }
 
-  private async copyActiveLink(): Promise<void> {
-    if (this.activeLinkUrl.length === 0) {
+  private openReportModal(pid: string, floor: string): void {
+    if (!CookieStore.getInstance().hasCookie()) {
+      showToast(this.getUIContext(), '请先登录后再举报');
+      this.goLogin();
       return;
     }
+    this.reportTargetPid = pid;
+    this.reportTargetFloor = floor;
+    this.reportReason = '';
+    this.reportSubmitting = false;
+    this.showReportModal = true;
+  }
+
+  private async submitReport(): Promise<void> {
+    if (this.reportSubmitting) {
+      return;
+    }
+    const reason = this.reportReason.trim();
+    if (reason.length === 0) {
+      showToast(this.getUIContext(), '请选择或填写举报原因');
+      return;
+    }
+    this.reportSubmitting = true;
     try {
-      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.activeLinkUrl);
-      await pasteboard.getSystemPasteboard().setData(data);
-      showToast(this.getUIContext(), '链接已复制到剪贴板');
-      this.activeLinkUrl = '';
+      const ok = await LkongApi.getInstance().reportPost(this.tid, this.reportTargetPid, reason);
+      if (this.disappeared) {
+        return;
+      }
+      if (ok) {
+        this.showReportModal = false;
+        showToast(this.getUIContext(), '举报已提交，感谢反馈');
+      } else {
+        showToast(this.getUIContext(), '举报提交未生效，请稍后重试');
+      }
     } catch (error) {
-      showToast(this.getUIContext(), '复制失败，请稍后重试');
+      if (this.disappeared) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        this.showReportModal = false;
+        showToast(this.getUIContext(), error.message);
+        this.goLogin();
+      } else {
+        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '举报失败，请稍后重试');
+      }
+    } finally {
+      if (!this.disappeared) {
+        this.reportSubmitting = false;
+      }
     }
   }
 
-  private openActiveLkongLink(): void {
-    const parsed = parseLkongUrl(this.activeLinkUrl);
-    this.activeLinkUrl = '';
-    if (parsed.kind === LkongLinkKind.THREAD) {
-      const params: ThreadRouteParams = {
-        tid: parsed.id,
-        title: `帖子 #${parsed.id}`,
-        pid: parsed.pid
-      };
-      AppNavigator.getInstance().push(Routes.THREAD, params);
-    } else if (parsed.kind === LkongLinkKind.FORUM) {
-      const params: ForumRouteParams = {
-        fid: parsed.id,
-        name: `版块 #${parsed.id}`
-      };
-      AppNavigator.getInstance().push(Routes.FORUM, params);
-    } else if (parsed.kind === LkongLinkKind.USER) {
-      const params: UserProfileRouteParams = {
-        uid: parsed.id,
-        name: ''
-      };
-      AppNavigator.getInstance().push(Routes.USER_PROFILE, params);
+  private async toggleBlockAuthor(uid: number, name: string): Promise<void> {
+    if (uid <= 0) {
+      return;
+    }
+    if (!CookieStore.getInstance().hasCookie()) {
+      showToast(this.getUIContext(), '请先登录后再管理黑名单');
+      this.goLogin();
+      return;
+    }
+    const alreadyBlocked = BlocklistPrefs.getInstance().isUserBlocked(uid);
+    try {
+      const ok = alreadyBlocked
+        ? await LkongApi.getInstance().deleteBlacklistUser(uid)
+        : await LkongApi.getInstance().blockUser(uid, true, '', name, '');
+      if (this.disappeared) {
+        return;
+      }
+      if (ok) {
+        showToast(this.getUIContext(), alreadyBlocked ? `已将 ${name} 移出黑名单` : `已拉黑 ${name}，其发言将自动隐藏`);
+      } else {
+        showToast(this.getUIContext(), '操作未生效，请重试');
+      }
+    } catch (error) {
+      if (this.disappeared) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        showToast(this.getUIContext(), error.message);
+        this.goLogin();
+      } else {
+        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '操作失败，请重试');
+      }
     }
   }
 
@@ -491,8 +921,8 @@ export struct ThreadPage {
       return;
     }
     let pid = rawPid;
-    if (pid.length === 0 && this.page === 1 && this.posts.length > 0) {
-      pid = this.posts[0].pid;
+    if (pid.length === 0 && this.page === 1 && this.rawPosts.length > 0) {
+      pid = this.rawPosts[0].pid;
     }
     if (pid.length === 0) {
       showToast(this.getUIContext(), '请先回到第 1 页或刷新后再收藏');
@@ -516,18 +946,26 @@ export struct ThreadPage {
     this.favError = '';
     try {
       const list = await LkongApi.getInstance().getMyFavoriteGroupList(this.tid, this.favTargetPid);
+      if (this.disappeared) {
+        return;
+      }
       this.favGroups = list;
       if (list.length === 0) {
         this.showCreateGroupForm = true;
       }
     } catch (error) {
+      if (this.disappeared) {
+        return;
+      }
       if (error instanceof ApiError) {
         this.favError = error.message;
       } else {
         this.favError = '加载云端收藏夹失败，请稍后重试。';
       }
     } finally {
-      this.favLoading = false;
+      if (!this.disappeared) {
+        this.favLoading = false;
+      }
     }
   }
 
@@ -544,6 +982,9 @@ export struct ThreadPage {
         this.favTargetPid,
         targetUndo
       );
+      if (this.disappeared) {
+        return;
+      }
       if (ok) {
         const nextList: FavoriteGroupOption[] = [];
         for (const item of this.favGroups) {
@@ -567,10 +1008,15 @@ export struct ThreadPage {
         showToast(this.getUIContext(), '操作未生效，请稍后重试');
       }
     } catch (error) {
+      if (this.disappeared) {
+        return;
+      }
       const message = error instanceof ApiError ? error.message : '操作失败，请稍后重试。';
       showToast(this.getUIContext(), message);
     } finally {
-      this.favSubmittingId = 0;
+      if (!this.disappeared) {
+        this.favSubmittingId = 0;
+      }
     }
   }
 
@@ -590,6 +1036,9 @@ export struct ThreadPage {
         this.newGroupDesc.trim(),
         this.newGroupPublic
       );
+      if (this.disappeared) {
+        return;
+      }
       if (created.id <= 0) {
         showToast(this.getUIContext(), '创建收藏夹失败');
         return;
@@ -604,6 +1053,9 @@ export struct ThreadPage {
         );
       } catch (favErr) {
         favorited = false;
+      }
+      if (this.disappeared) {
+        return;
       }
       const nextList: FavoriteGroupOption[] = [];
       for (const item of this.favGroups) {
@@ -624,11 +1076,24 @@ export struct ThreadPage {
         favorited ? `已新建「${title}」并完成收藏` : `已新建「${title}」，点击即可收藏`
       );
     } catch (error) {
+      if (this.disappeared) {
+        return;
+      }
       const message = error instanceof ApiError ? error.message : '新建收藏夹失败，请稍后重试。';
       showToast(this.getUIContext(), message);
     } finally {
-      this.creatingGroup = false;
+      if (!this.disappeared) {
+        this.creatingGroup = false;
+      }
     }
+  }
+
+  private blockReasonForPost(post: PostItem): string {
+    if (this.currentUserId > 0 && post.authorId === this.currentUserId) {
+      return '';
+    }
+    const plain = renderPostContent(post.contentHtml);
+    return BlocklistPrefs.getInstance().getPostBlockReason(post.authorId, plain);
   }
 
   build() {
@@ -665,7 +1130,7 @@ export struct ThreadPage {
               .backgroundColor(getTheme(this.isDark).accentBg)
               .fontColor(getTheme(this.isDark).accent)
               .onClick(() => {
-                this.loadPage();
+                this.loadPage(this.page, false);
               })
           }
           .width('100%')
@@ -739,7 +1204,7 @@ export struct ThreadPage {
                 message: this.errorMessage,
                 actionText: '重试',
                 onAction: () => {
-                  this.loadPage();
+                  this.loadPage(this.page, false);
                 }
               })
             }
@@ -750,70 +1215,147 @@ export struct ThreadPage {
               Refresh({ refreshing: $$this.refreshing }) {
                 List({ space: 10, scroller: this.listScroller }) {
                   ListItem() {
-                    Column({ space: 6 }) {
-                      Text(this.displayTitle())
+                    Column({ space: 8 }) {
+                      Row({ space: 6 }) {
+                        if (this.isLocked) {
+                          Text('已锁定')
+                            .fontSize(10)
+                            .fontColor(getTheme(this.isDark).dangerText)
+                            .backgroundColor(getTheme(this.isDark).dangerBg)
+                            .borderRadius(4)
+                            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                        }
+                        Text(this.displayTitle())
+                          .fontSize(17)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor(getTheme(this.isDark).textPrimary)
+                          .layoutWeight(1)
+                          .copyOption(CopyOptions.LocalDevice)
+                      }
+                      .width('100%')
+                      .alignItems(VerticalAlign.Top)
+
+                      if (this.tags.length > 0) {
+                        Row({ space: 6 }) {
+                          ForEach(this.tags, (tag: ThreadTag) => {
+                            Text(`#${tag.name}`)
+                              .fontSize(10)
+                              .fontColor(getTheme(this.isDark).accent)
+                              .backgroundColor(getTheme(this.isDark).accentBg)
+                              .borderRadius(4)
+                              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                          }, (tag: ThreadTag) => `th_tag_${tag.id}_${tag.name}`)
+                        }
                         .width('100%')
-                        .fontSize(17)
-                        .fontWeight(FontWeight.Bold)
-                        .fontColor(getTheme(this.isDark).textPrimary)
+                      }
+
                       Row({ space: 8 }) {
                         Text(this.authorName.length > 0 ? this.authorName : '匿名用户')
                           .fontSize(12)
                           .fontColor(
                             this.authorId > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary
                           )
-                          .layoutWeight(1)
                           .maxLines(1)
                           .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .constraintSize({ maxWidth: 140 })
                           .onClick(() => {
                             this.openUserProfile(this.authorId, this.authorName);
                           })
+                        Text(`回 ${this.replyCount} · 阅 ${this.viewCount}`)
+                          .fontSize(12)
+                          .fontColor(getTheme(this.isDark).textMuted)
+                        Blank()
                         Text(formatTime(this.postTime))
                           .fontSize(12)
                           .fontColor(getTheme(this.isDark).textMuted)
                       }
                       .width('100%')
 
-                      Row({ space: 8 }) {
-                        Text(`回复 ${this.replyCount}`)
-                          .fontSize(12)
-                          .fontColor(getTheme(this.isDark).textMuted)
-                        Text(`查看 ${this.viewCount}`)
-                          .fontSize(12)
-                          .fontColor(getTheme(this.isDark).textMuted)
+                      Row({ space: 6 }) {
                         if (this.forumName.length > 0) {
                           Text(this.forumName)
-                            .fontSize(12)
-                            .fontColor(getTheme(this.isDark).textMuted)
+                            .fontSize(11)
+                            .fontColor(this.fid > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary)
+                            .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                            .borderRadius(4)
+                            .padding({ left: 7, right: 7, top: 4, bottom: 4 })
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
                             .constraintSize({ maxWidth: 96 })
+                            .onClick(() => {
+                              this.openForum();
+                            })
                         }
                         Blank()
-                        Button('收藏主题')
+                        Button('复制链接')
                           .fontSize(11)
                           .height(26)
-                          .padding({ left: 10, right: 10 })
+                          .padding({ left: 8, right: 8 })
+                          .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                          .fontColor(getTheme(this.isDark).textPrimary)
+                          .onClick(() => {
+                            copyTextToClipboard(
+                              this.getUIContext(),
+                              `https://www.lkong.com/thread/${this.tid}`,
+                              '帖子链接已复制'
+                            );
+                          })
+                        Button(this.reverseOrder ? '正序' : '倒序')
+                          .fontSize(11)
+                          .height(26)
+                          .padding({ left: 8, right: 8 })
+                          .backgroundColor(
+                            this.reverseOrder ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).accentBg
+                          )
+                          .fontColor(this.reverseOrder ? Color.White : getTheme(this.isDark).accent)
+                          .onClick(() => {
+                            this.toggleReverseOrder();
+                          })
+                        Button('收藏')
+                          .fontSize(11)
+                          .height(26)
+                          .padding({ left: 8, right: 8 })
                           .backgroundColor(getTheme(this.isDark).accentBg)
                           .fontColor(getTheme(this.isDark).accent)
                           .onClick(() => {
                             this.openFavoriteModal(this.firstPid, '主题主楼');
                           })
                         if (this.authorId > 0) {
-                          Button(this.onlyAuthor ? '查看全部' : '只看作者')
+                          Button(this.filterAuthorId === this.authorId ? '看全部' : '只看作者')
                             .fontSize(11)
                             .height(26)
-                            .padding({ left: 10, right: 10 })
+                            .padding({ left: 8, right: 8 })
                             .backgroundColor(
-                              this.onlyAuthor ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).accentBg
+                              this.filterAuthorId === this.authorId
+                                ? getTheme(this.isDark).accentSolid
+                                : getTheme(this.isDark).accentBg
                             )
-                            .fontColor(this.onlyAuthor ? Color.White : getTheme(this.isDark).accent)
+                            .fontColor(this.filterAuthorId === this.authorId ? Color.White : getTheme(this.isDark).accent)
                             .onClick(() => {
-                              this.toggleOnlyAuthor();
+                              this.toggleOnlyThreadAuthor();
                             })
                         }
                       }
                       .width('100%')
+
+                      if (this.filterAuthorId > 0 && this.filterAuthorId !== this.authorId) {
+                        Row({ space: 8 }) {
+                          Text(`当前仅看 @${this.filterAuthorName} 的发言`)
+                            .fontSize(12)
+                            .fontColor(getTheme(this.isDark).accent)
+                            .layoutWeight(1)
+                          Text('恢复全部')
+                            .fontSize(12)
+                            .fontColor(getTheme(this.isDark).dangerText)
+                            .onClick(() => {
+                              this.clearAuthorFilter();
+                            })
+                        }
+                        .width('100%')
+                        .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                        .backgroundColor(getTheme(this.isDark).accentBg)
+                        .borderRadius(6)
+                      }
                     }
                     .width('100%')
                     .padding(14)
@@ -822,16 +1364,50 @@ export struct ThreadPage {
                     .alignItems(HorizontalAlign.Start)
                   }
 
-                  if (this.posts.length === 0) {
+                  if (this.resumeProgressPage > 1) {
+                    ListItem() {
+                      Row({ space: 8 }) {
+                        Text(`上次读到第 ${this.resumeProgressPage} 页`)
+                          .fontSize(12)
+                          .fontColor(getTheme(this.isDark).bannerText)
+                          .layoutWeight(1)
+                        Button('继续阅读')
+                          .fontSize(11)
+                          .height(26)
+                          .backgroundColor(getTheme(this.isDark).bannerBtnBg)
+                          .fontColor(getTheme(this.isDark).bannerText)
+                          .onClick(() => {
+                            const target = this.resumeProgressPage;
+                            this.resumeProgressPage = 0;
+                            this.loadPage(target, false);
+                          })
+                        Text('×')
+                          .fontSize(14)
+                          .fontColor(getTheme(this.isDark).bannerText)
+                          .padding({ left: 4, right: 4 })
+                          .onClick(() => {
+                            this.resumeProgressPage = 0;
+                          })
+                      }
+                      .width('100%')
+                      .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+                      .backgroundColor(getTheme(this.isDark).bannerBg)
+                      .borderRadius(8)
+                    }
+                  }
+
+                  if (this.postsCount === 0) {
                     ListItem() {
                       StateView({
                         title: '暂无楼层',
-                        message: this.onlyAuthor ? '作者当前页没有可显示的发言。' : '当前页没有可显示的楼层内容。'
+                        message: this.filterAuthorId > 0
+                          ? '该用户当前页没有可显示的发言。'
+                          : '当前页没有可显示的楼层内容。'
                       })
                     }
                   }
 
-                  ForEach(this.posts, (post: PostItem, index: number) => {
+                  LazyForEach(this.postsDataSource, (post: PostItem) => {
                     ListItem() {
                       PostCard({
                         pid: post.pid,
@@ -847,11 +1423,16 @@ export struct ThreadPage {
                         quoteAuthorName: post.quote !== null ? post.quote.authorName : '',
                         quoteContentHtml: post.quote !== null ? post.quote.contentHtml : '',
                         rates: post.rates,
+                        initialRatesExpanded: this.justRatedPid.length > 0 && this.justRatedPid === post.pid,
+                        polls: this.polls,
+                        votingPollId: this.votingPollId,
+                        blockReason: this.blockReasonForPost(post),
                         isHighlighted: this.highlightPid.length > 0 && post.pid === this.highlightPid,
                         canReply: !this.isLocked,
                         canEdit: !this.isLocked && this.currentUserId > 0 && post.authorId === this.currentUserId,
-                        canRate: true,
+                        canRate: !this.isLocked && (this.currentUserId <= 0 || post.authorId !== this.currentUserId),
                         canFavorite: true,
+                        canMore: true,
                         onImageClick: (url: string) => {
                           this.openPostImageViewer(post.pid, url);
                         },
@@ -873,18 +1454,38 @@ export struct ThreadPage {
                         },
                         onRateClick: (pid: string, floor: string, authorName: string) => {
                           this.openRateModal(pid, floor, authorName);
+                        },
+                        onQuoteJump: (quotePid: string) => {
+                          this.handleQuoteJump(quotePid);
+                        },
+                        onVotePoll: (pollId: string, selectedIndices: number[]) => {
+                          this.submitPollVote(pollId, selectedIndices);
+                        },
+                        onMoreClick: (
+                          pid: string,
+                          floor: string,
+                          authorId: number,
+                          authorName: string,
+                          contentHtml: string
+                        ) => {
+                          this.moreTarget = {
+                            pid: pid,
+                            floor: floor,
+                            authorId: authorId,
+                            authorName: authorName,
+                            contentHtml: contentHtml
+                          };
                         }
                       })
                     }
-                  }, (post: PostItem, index: number) =>
-                    post.pid.length > 0
-                      ? `${this.onlyAuthor ? 'a' : 'all'}_${this.page}_${post.pid}_${post.quote !== null ? 'q' : 'nq'}_${post.rates.length}_${post.pid === this.highlightPid ? 'hl' : 'nhl'}_${this.currentUserId}`
-                      : `${this.onlyAuthor ? 'a' : 'all'}_${this.page}_${post.floor}_${index}`
+                  }, (post: PostItem) =>
+                    `${this.loadContentSeq}_${this.page}_${this.reverseOrder ? 'r' : 'f'}_${post.pid}_${post.rates.length}_${this.pollsRevision}_${this.votingPollId}_${this.blocklistSeq}_${post.pid === this.highlightPid ? '1' : '0'}_${this.justRatedPid === post.pid ? 'jr' : ''}`
                   )
                 }
                 .width('100%')
                 .height('100%')
                 .padding({ left: 16, right: 16 })
+                .cachedCount(4)
                 .scrollBar(BarState.Auto)
                 .onScrollIndex((start: number) => {
                   this.showScrollTop = start >= 2;
@@ -893,7 +1494,7 @@ export struct ThreadPage {
               .width('100%')
               .height('100%')
               .onRefreshing(() => {
-                this.loadPage(true);
+                this.loadPage(this.page, true);
               })
 
               if (this.showScrollTop) {
@@ -912,36 +1513,41 @@ export struct ThreadPage {
             .layoutWeight(1)
 
             Row({ space: 8 }) {
-              Button('上一页')
+              Button(this.reverseOrder ? '更新楼' : '上一页')
                 .fontSize(12)
                 .height(34)
                 .backgroundColor(
-                  this.page > 1 ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).disabledBtnBg
+                  this.canGoLeftNav() ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).disabledBtnBg
                 )
-                .fontColor(this.page > 1 ? Color.White : getTheme(this.isDark).disabledBtnText)
-                .enabled(this.page > 1)
+                .fontColor(this.canGoLeftNav() ? Color.White : getTheme(this.isDark).disabledBtnText)
+                .enabled(this.canGoLeftNav())
                 .onClick(() => {
-                  this.previousPage();
+                  this.goLeftNav();
                 })
-              Button(this.onlyAuthor ? `仅作者·${this.page}页 ▾` : `${this.page} / ${this.totalPages} 页 ▾`)
+              Button(
+                this.filterAuthorId > 0
+                  ? `筛选·${this.page}页 ▾`
+                  : `${this.reverseOrder ? '倒序·' : ''}${this.page} / ${this.totalPages} 页 ▾`
+              )
                 .fontSize(12)
                 .height(34)
                 .backgroundColor(getTheme(this.isDark).cardBg)
                 .fontColor(getTheme(this.isDark).textPrimary)
                 .onClick(() => {
                   this.jumpInput = '';
+                  this.jumpMode = 'page';
                   this.showJumpModal = true;
                 })
-              Button('下一页')
+              Button(this.reverseOrder ? '更早楼' : '下一页')
                 .fontSize(12)
                 .height(34)
                 .backgroundColor(
-                  this.hasMore ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).disabledBtnBg
+                  this.canGoRightNav() ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).disabledBtnBg
                 )
-                .fontColor(this.hasMore ? Color.White : getTheme(this.isDark).disabledBtnText)
-                .enabled(this.hasMore)
+                .fontColor(this.canGoRightNav() ? Color.White : getTheme(this.isDark).disabledBtnText)
+                .enabled(this.canGoRightNav())
                 .onClick(() => {
-                  this.nextPage();
+                  this.goRightNav();
                 })
               Button(this.isLocked ? '已锁' : '回复')
                 .fontSize(12)
@@ -963,6 +1569,237 @@ export struct ThreadPage {
         .width('100%')
         .height('100%')
         .backgroundColor(getTheme(this.isDark).pageBg)
+
+        if (this.moreTarget !== null) {
+          Column() {
+            Column({ space: 10 }) {
+              Text(
+                `${this.moreTarget.floor.length > 0 ? `第 ${this.moreTarget.floor} 楼` : '楼层操作'} · ${this.moreTarget.authorName.length > 0 ? this.moreTarget.authorName : '匿名用户'}`
+              )
+                .fontSize(15)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(getTheme(this.isDark).textPrimary)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+              Button('复制楼层正文')
+                .fontSize(13)
+                .height(38)
+                .width('100%')
+                .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                .fontColor(getTheme(this.isDark).textPrimary)
+                .onClick(() => {
+                  const target = this.moreTarget;
+                  this.moreTarget = null;
+                  if (target !== null) {
+                    const plain = renderPostContent(target.contentHtml).trim();
+                    copyTextToClipboard(this.getUIContext(), plain, '楼层正文已复制');
+                  }
+                })
+
+              Button('复制楼层直达链接')
+                .fontSize(13)
+                .height(38)
+                .width('100%')
+                .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                .fontColor(getTheme(this.isDark).textPrimary)
+                .onClick(() => {
+                  const target = this.moreTarget;
+                  this.moreTarget = null;
+                  if (target !== null) {
+                    const link = target.pid.length > 0
+                      ? `https://www.lkong.com/thread/${this.tid}?pid=${target.pid}`
+                      : `https://www.lkong.com/thread/${this.tid}`;
+                    copyTextToClipboard(this.getUIContext(), link, '楼层链接已复制');
+                  }
+                })
+
+              if (this.moreTarget.authorId > 0) {
+                Button(
+                  this.filterAuthorId === this.moreTarget.authorId
+                    ? '取消只看此人'
+                    : `只看 ${this.moreTarget.authorName} 的发言`
+                )
+                  .fontSize(13)
+                  .height(38)
+                  .width('100%')
+                  .backgroundColor(getTheme(this.isDark).accentBg)
+                  .fontColor(getTheme(this.isDark).accent)
+                  .onClick(() => {
+                    const target = this.moreTarget;
+                    this.moreTarget = null;
+                    if (target !== null) {
+                      if (this.filterAuthorId === target.authorId) {
+                        this.clearAuthorFilter();
+                      } else {
+                        this.filterBySpecificUser(target.authorId, target.authorName);
+                      }
+                    }
+                  })
+              }
+
+              if (this.moreTarget.authorId > 0 && this.moreTarget.authorId !== this.currentUserId) {
+                Button(
+                  BlocklistPrefs.getInstance().isUserBlocked(this.moreTarget.authorId)
+                    ? `取消拉黑 ${this.moreTarget.authorName}`
+                    : `拉黑作者 ${this.moreTarget.authorName}`
+                )
+                  .fontSize(13)
+                  .height(38)
+                  .width('100%')
+                  .backgroundColor(getTheme(this.isDark).dangerBg)
+                  .fontColor(getTheme(this.isDark).dangerText)
+                  .onClick(() => {
+                    const target = this.moreTarget;
+                    this.moreTarget = null;
+                    if (target !== null) {
+                      this.toggleBlockAuthor(target.authorId, target.authorName);
+                    }
+                  })
+              }
+
+              Button('官方举报该楼层')
+                .fontSize(13)
+                .height(38)
+                .width('100%')
+                .backgroundColor(getTheme(this.isDark).dangerBg)
+                .fontColor(getTheme(this.isDark).dangerText)
+                .onClick(() => {
+                  const target = this.moreTarget;
+                  this.moreTarget = null;
+                  if (target !== null) {
+                    this.openReportModal(target.pid, target.floor);
+                  }
+                })
+
+              Button('取消')
+                .fontSize(13)
+                .height(34)
+                .width('100%')
+                .backgroundColor(Color.Transparent)
+                .fontColor(getTheme(this.isDark).textMuted)
+                .onClick(() => {
+                  this.moreTarget = null;
+                })
+            }
+            .width('86%')
+            .constraintSize({ maxWidth: 400 })
+            .padding(16)
+            .backgroundColor(getTheme(this.isDark).cardBg)
+            .borderRadius(14)
+            .alignItems(HorizontalAlign.Start)
+            .onClick(() => {
+            })
+          }
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#80000000')
+          .justifyContent(FlexAlign.Center)
+          .onClick(() => {
+            this.moreTarget = null;
+          })
+        }
+
+        if (this.showReportModal) {
+          Column() {
+            Column({ space: 12 }) {
+              Text(`举报${this.reportTargetFloor.length > 0 ? `第 ${this.reportTargetFloor} 楼` : '楼层'}`)
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(getTheme(this.isDark).textPrimary)
+
+              Row({ space: 6 }) {
+                ForEach(REPORT_PRESETS.slice(0, 2), (preset: string) => {
+                  Button(preset)
+                    .fontSize(11)
+                    .height(28)
+                    .layoutWeight(1)
+                    .backgroundColor(
+                      this.reportReason === preset ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
+                    )
+                    .fontColor(this.reportReason === preset ? Color.White : getTheme(this.isDark).textPrimary)
+                    .onClick(() => {
+                      this.reportReason = preset;
+                    })
+                }, (preset: string) => `rp1_${preset}_${this.reportReason}`)
+              }
+              .width('100%')
+
+              Row({ space: 6 }) {
+                ForEach(REPORT_PRESETS.slice(2, 4), (preset: string) => {
+                  Button(preset)
+                    .fontSize(11)
+                    .height(28)
+                    .layoutWeight(1)
+                    .backgroundColor(
+                      this.reportReason === preset ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
+                    )
+                    .fontColor(this.reportReason === preset ? Color.White : getTheme(this.isDark).textPrimary)
+                    .onClick(() => {
+                      this.reportReason = preset;
+                    })
+                }, (preset: string) => `rp2_${preset}_${this.reportReason}`)
+              }
+              .width('100%')
+
+              TextInput({
+                placeholder: '填写具体举报原因（必填）',
+                text: this.reportReason
+              })
+                .height(40)
+                .fontSize(14)
+                .fontColor(getTheme(this.isDark).textPrimary)
+                .placeholderColor(getTheme(this.isDark).textMuted)
+                .backgroundColor(getTheme(this.isDark).inputBg)
+                .onChange((val: string) => {
+                  this.reportReason = val;
+                })
+
+              Row({ space: 10 }) {
+                Button('取消')
+                  .fontSize(13)
+                  .height(36)
+                  .layoutWeight(1)
+                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                  .fontColor(getTheme(this.isDark).textSecondary)
+                  .enabled(!this.reportSubmitting)
+                  .onClick(() => {
+                    if (!this.reportSubmitting) {
+                      this.showReportModal = false;
+                    }
+                  })
+                Button(this.reportSubmitting ? '提交中...' : '提交举报')
+                  .fontSize(13)
+                  .height(36)
+                  .layoutWeight(1)
+                  .backgroundColor(getTheme(this.isDark).dangerBg)
+                  .fontColor(getTheme(this.isDark).dangerText)
+                  .enabled(!this.reportSubmitting)
+                  .onClick(() => {
+                    this.submitReport();
+                  })
+              }
+              .width('100%')
+            }
+            .width('86%')
+            .constraintSize({ maxWidth: 420 })
+            .padding(16)
+            .backgroundColor(getTheme(this.isDark).cardBg)
+            .borderRadius(14)
+            .alignItems(HorizontalAlign.Start)
+            .onClick(() => {
+            })
+          }
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#80000000')
+          .justifyContent(FlexAlign.Center)
+          .onClick(() => {
+            if (!this.reportSubmitting) {
+              this.showReportModal = false;
+            }
+          })
+        }
 
         if (this.showRateModal) {
           Column() {
@@ -1034,8 +1871,11 @@ export struct ThreadPage {
                   .layoutWeight(1)
                   .backgroundColor(getTheme(this.isDark).surfaceMuted)
                   .fontColor(getTheme(this.isDark).textSecondary)
+                  .enabled(!this.rateSubmitting)
                   .onClick(() => {
-                    this.showRateModal = false;
+                    if (!this.rateSubmitting) {
+                      this.showRateModal = false;
+                    }
                   })
                 Button(this.rateSubmitting ? '提交中...' : '确定评分')
                   .fontSize(13)
@@ -1053,6 +1893,7 @@ export struct ThreadPage {
               .width('100%')
             }
             .width('86%')
+            .constraintSize({ maxWidth: 420 })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
@@ -1065,230 +1906,236 @@ export struct ThreadPage {
           .backgroundColor('#80000000')
           .justifyContent(FlexAlign.Center)
           .onClick(() => {
-            this.showRateModal = false;
+            if (!this.rateSubmitting) {
+              this.showRateModal = false;
+            }
           })
         }
 
         if (this.showFavoriteModal) {
           Column() {
-            Column({ space: 12 }) {
-              Row() {
-                Column({ space: 2 }) {
-                  Text('收藏到云端分组')
-                    .fontSize(16)
-                    .fontWeight(FontWeight.Bold)
+            Scroll() {
+              Column({ space: 12 }) {
+                Row() {
+                  Column({ space: 2 }) {
+                    Text('收藏到云端分组')
+                      .fontSize(16)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(getTheme(this.isDark).textPrimary)
+                    Text(`目标：${this.favTargetLabel}`)
+                      .fontSize(12)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  Button('刷新')
+                    .fontSize(12)
+                    .height(28)
+                    .backgroundColor(getTheme(this.isDark).surfaceMuted)
                     .fontColor(getTheme(this.isDark).textPrimary)
-                  Text(`目标：${this.favTargetLabel}`)
-                    .fontSize(12)
-                    .fontColor(getTheme(this.isDark).textSecondary)
-                }
-                .alignItems(HorizontalAlign.Start)
-                .layoutWeight(1)
-
-                Button('刷新')
-                  .fontSize(12)
-                  .height(28)
-                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                  .fontColor(getTheme(this.isDark).textPrimary)
-                  .onClick(() => {
-                    this.loadFavoriteGroups();
-                  })
-              }
-              .width('100%')
-
-              if (this.favLoading) {
-                Row({ space: 8 }) {
-                  LoadingProgress()
-                    .width(24)
-                    .height(24)
-                    .color(getTheme(this.isDark).accent)
-                  Text('正在获取云端收藏夹...')
-                    .fontSize(13)
-                    .fontColor(getTheme(this.isDark).textSecondary)
-                }
-                .width('100%')
-                .padding({ top: 12, bottom: 12 })
-                .justifyContent(FlexAlign.Center)
-              } else if (this.favError.length > 0) {
-                Column({ space: 8 }) {
-                  Text(this.favError)
-                    .fontSize(13)
-                    .fontColor(getTheme(this.isDark).dangerText)
-                  Button('重试')
-                    .fontSize(12)
-                    .height(30)
-                    .backgroundColor(getTheme(this.isDark).accentBg)
-                    .fontColor(getTheme(this.isDark).accent)
                     .onClick(() => {
                       this.loadFavoriteGroups();
                     })
                 }
                 .width('100%')
-                .padding({ top: 8, bottom: 8 })
-                .alignItems(HorizontalAlign.Center)
-              } else {
-                if (this.favGroups.length === 0) {
-                  Text('你还没有云端收藏夹，请先在下方新建。')
-                    .fontSize(13)
-                    .fontColor(getTheme(this.isDark).textSecondary)
-                    .padding({ top: 6, bottom: 6 })
-                } else {
-                  Scroll() {
-                    Column({ space: 8 }) {
-                      ForEach(this.favGroups, (group: FavoriteGroupOption) => {
-                        Row({ space: 8 }) {
-                          Column({ space: 2 }) {
-                            Text(group.title)
-                              .fontSize(14)
-                              .fontWeight(FontWeight.Medium)
-                              .fontColor(getTheme(this.isDark).textPrimary)
-                              .maxLines(1)
-                              .textOverflow({ overflow: TextOverflow.Ellipsis })
-                            Text(group.isPublic ? '公开' : '私密')
-                              .fontSize(11)
-                              .fontColor(getTheme(this.isDark).textMuted)
-                          }
-                          .layoutWeight(1)
-                          .alignItems(HorizontalAlign.Start)
 
-                          Button(
-                            this.favSubmittingId === group.id
-                              ? '处理中'
-                              : (group.hasFavorited ? '已收藏' : '收藏')
-                          )
-                            .fontSize(12)
-                            .height(30)
-                            .backgroundColor(
-                              group.hasFavorited
-                                ? getTheme(this.isDark).accentSolid
-                                : getTheme(this.isDark).accentBg
-                            )
-                            .fontColor(
-                              group.hasFavorited
-                                ? Color.White
-                                : getTheme(this.isDark).accent
-                            )
-                            .enabled(this.favSubmittingId === 0 && !this.creatingGroup)
-                            .onClick(() => {
-                              this.toggleGroupFavorite(group);
-                            })
-                        }
-                        .width('100%')
-                        .padding(10)
-                        .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                        .borderRadius(8)
-                      }, (group: FavoriteGroupOption) =>
-                        `${this.isDark ? 'd' : 'l'}_${group.id}_${group.hasFavorited ? '1' : '0'}_${this.favSubmittingId}`
-                      )
-                    }
-                    .width('100%')
+                if (this.favLoading) {
+                  Row({ space: 8 }) {
+                    LoadingProgress()
+                      .width(24)
+                      .height(24)
+                      .color(getTheme(this.isDark).accent)
+                    Text('正在获取云端收藏夹...')
+                      .fontSize(13)
+                      .fontColor(getTheme(this.isDark).textSecondary)
                   }
-                  .constraintSize({ maxHeight: 220 })
-                }
-
-                Button(this.showCreateGroupForm ? '收起新建表单' : '+ 新建云端收藏夹')
-                  .fontSize(12)
-                  .height(32)
                   .width('100%')
-                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                  .fontColor(getTheme(this.isDark).accent)
-                  .onClick(() => {
-                    this.showCreateGroupForm = !this.showCreateGroupForm;
-                  })
-
-                if (this.showCreateGroupForm) {
+                  .padding({ top: 12, bottom: 12 })
+                  .justifyContent(FlexAlign.Center)
+                } else if (this.favError.length > 0) {
                   Column({ space: 8 }) {
-                    TextInput({
-                      placeholder: '收藏夹名称（必填）',
-                      text: this.newGroupTitle
-                    })
-                      .height(38)
+                    Text(this.favError)
                       .fontSize(13)
-                      .fontColor(getTheme(this.isDark).textPrimary)
-                      .placeholderColor(getTheme(this.isDark).textMuted)
-                      .backgroundColor(getTheme(this.isDark).inputBg)
-                      .onChange((val: string) => {
-                        this.newGroupTitle = val;
+                      .fontColor(getTheme(this.isDark).dangerText)
+                    Button('重试')
+                      .fontSize(12)
+                      .height(30)
+                      .backgroundColor(getTheme(this.isDark).accentBg)
+                      .fontColor(getTheme(this.isDark).accent)
+                      .onClick(() => {
+                        this.loadFavoriteGroups();
                       })
-                    TextInput({
-                      placeholder: '简介（选填）',
-                      text: this.newGroupDesc
-                    })
-                      .height(38)
-                      .fontSize(13)
-                      .fontColor(getTheme(this.isDark).textPrimary)
-                      .placeholderColor(getTheme(this.isDark).textMuted)
-                      .backgroundColor(getTheme(this.isDark).inputBg)
-                      .onChange((val: string) => {
-                        this.newGroupDesc = val;
-                      })
-                    Row({ space: 8 }) {
-                      Text('可见性：')
-                        .fontSize(12)
-                        .fontColor(getTheme(this.isDark).textSecondary)
-                      Button('公开')
-                        .fontSize(12)
-                        .height(28)
-                        .backgroundColor(
-                          this.newGroupPublic
-                            ? getTheme(this.isDark).accentSolid
-                            : getTheme(this.isDark).surfaceMuted
-                        )
-                        .fontColor(this.newGroupPublic ? Color.White : getTheme(this.isDark).textPrimary)
-                        .onClick(() => {
-                          this.newGroupPublic = true;
-                        })
-                      Button('私密')
-                        .fontSize(12)
-                        .height(28)
-                        .backgroundColor(
-                          !this.newGroupPublic
-                            ? getTheme(this.isDark).accentSolid
-                            : getTheme(this.isDark).surfaceMuted
-                        )
-                        .fontColor(!this.newGroupPublic ? Color.White : getTheme(this.isDark).textPrimary)
-                        .onClick(() => {
-                          this.newGroupPublic = false;
-                        })
-                      Blank()
-                      Button(this.creatingGroup ? '创建中...' : '创建并收藏')
-                        .fontSize(12)
-                        .height(30)
-                        .backgroundColor(
-                          this.creatingGroup
-                            ? getTheme(this.isDark).disabledBtnBg
-                            : getTheme(this.isDark).accentSolid
-                        )
-                        .fontColor(this.creatingGroup ? getTheme(this.isDark).disabledBtnText : Color.White)
-                        .enabled(!this.creatingGroup)
-                        .onClick(() => {
-                          this.submitCreateGroup();
-                        })
-                    }
-                    .width('100%')
                   }
                   .width('100%')
-                  .padding(10)
-                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                  .borderRadius(8)
-                }
-              }
+                  .padding({ top: 8, bottom: 8 })
+                  .alignItems(HorizontalAlign.Center)
+                } else {
+                  if (this.favGroups.length === 0) {
+                    Text('你还没有云端收藏夹，请先在下方新建。')
+                      .fontSize(13)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                      .padding({ top: 6, bottom: 6 })
+                  } else {
+                    Scroll() {
+                      Column({ space: 8 }) {
+                        ForEach(this.favGroups, (group: FavoriteGroupOption) => {
+                          Row({ space: 8 }) {
+                            Column({ space: 2 }) {
+                              Text(group.title)
+                                .fontSize(14)
+                                .fontWeight(FontWeight.Medium)
+                                .fontColor(getTheme(this.isDark).textPrimary)
+                                .maxLines(1)
+                                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                              Text(group.isPublic ? '公开' : '私密')
+                                .fontSize(11)
+                                .fontColor(getTheme(this.isDark).textMuted)
+                            }
+                            .layoutWeight(1)
+                            .alignItems(HorizontalAlign.Start)
 
-              Button('关闭')
-                .fontSize(13)
-                .height(34)
-                .width('100%')
-                .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                .fontColor(getTheme(this.isDark).textSecondary)
-                .onClick(() => {
-                  this.showFavoriteModal = false;
-                })
+                            Button(
+                              this.favSubmittingId === group.id
+                                ? '处理中'
+                                : (group.hasFavorited ? '已收藏' : '收藏')
+                            )
+                              .fontSize(12)
+                              .height(30)
+                              .backgroundColor(
+                                group.hasFavorited
+                                  ? getTheme(this.isDark).accentSolid
+                                  : getTheme(this.isDark).accentBg
+                              )
+                              .fontColor(
+                                group.hasFavorited
+                                  ? Color.White
+                                  : getTheme(this.isDark).accent
+                              )
+                              .enabled(this.favSubmittingId === 0 && !this.creatingGroup)
+                              .onClick(() => {
+                                this.toggleGroupFavorite(group);
+                              })
+                          }
+                          .width('100%')
+                          .padding(10)
+                          .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                          .borderRadius(8)
+                        }, (group: FavoriteGroupOption) =>
+                          `${this.isDark ? 'd' : 'l'}_${group.id}_${group.hasFavorited ? '1' : '0'}_${this.favSubmittingId}`
+                        )
+                      }
+                      .width('100%')
+                    }
+                    .constraintSize({ maxHeight: 200 })
+                  }
+
+                  Button(this.showCreateGroupForm ? '收起新建表单' : '+ 新建云端收藏夹')
+                    .fontSize(12)
+                    .height(32)
+                    .width('100%')
+                    .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                    .fontColor(getTheme(this.isDark).accent)
+                    .onClick(() => {
+                      this.showCreateGroupForm = !this.showCreateGroupForm;
+                    })
+
+                  if (this.showCreateGroupForm) {
+                    Column({ space: 8 }) {
+                      TextInput({
+                        placeholder: '收藏夹名称（必填）',
+                        text: this.newGroupTitle
+                      })
+                        .height(38)
+                        .fontSize(13)
+                        .fontColor(getTheme(this.isDark).textPrimary)
+                        .placeholderColor(getTheme(this.isDark).textMuted)
+                        .backgroundColor(getTheme(this.isDark).inputBg)
+                        .onChange((val: string) => {
+                          this.newGroupTitle = val;
+                        })
+                      TextInput({
+                        placeholder: '简介（选填）',
+                        text: this.newGroupDesc
+                      })
+                        .height(38)
+                        .fontSize(13)
+                        .fontColor(getTheme(this.isDark).textPrimary)
+                        .placeholderColor(getTheme(this.isDark).textMuted)
+                        .backgroundColor(getTheme(this.isDark).inputBg)
+                        .onChange((val: string) => {
+                          this.newGroupDesc = val;
+                        })
+                      Row({ space: 8 }) {
+                        Text('可见性：')
+                          .fontSize(12)
+                          .fontColor(getTheme(this.isDark).textSecondary)
+                        Button('公开')
+                          .fontSize(12)
+                          .height(28)
+                          .backgroundColor(
+                            this.newGroupPublic
+                              ? getTheme(this.isDark).accentSolid
+                              : getTheme(this.isDark).surfaceMuted
+                          )
+                          .fontColor(this.newGroupPublic ? Color.White : getTheme(this.isDark).textPrimary)
+                          .onClick(() => {
+                            this.newGroupPublic = true;
+                          })
+                        Button('私密')
+                          .fontSize(12)
+                          .height(28)
+                          .backgroundColor(
+                            !this.newGroupPublic
+                              ? getTheme(this.isDark).accentSolid
+                              : getTheme(this.isDark).surfaceMuted
+                          )
+                          .fontColor(!this.newGroupPublic ? Color.White : getTheme(this.isDark).textPrimary)
+                          .onClick(() => {
+                            this.newGroupPublic = false;
+                          })
+                        Blank()
+                        Button(this.creatingGroup ? '创建中...' : '创建并收藏')
+                          .fontSize(12)
+                          .height(30)
+                          .backgroundColor(
+                            this.creatingGroup
+                              ? getTheme(this.isDark).disabledBtnBg
+                              : getTheme(this.isDark).accentSolid
+                          )
+                          .fontColor(this.creatingGroup ? getTheme(this.isDark).disabledBtnText : Color.White)
+                          .enabled(!this.creatingGroup)
+                          .onClick(() => {
+                            this.submitCreateGroup();
+                          })
+                      }
+                      .width('100%')
+                    }
+                    .width('100%')
+                    .padding(10)
+                    .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                    .borderRadius(8)
+                  }
+                }
+
+                Button('关闭')
+                  .fontSize(13)
+                  .height(34)
+                  .width('100%')
+                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                  .fontColor(getTheme(this.isDark).textSecondary)
+                  .onClick(() => {
+                    this.showFavoriteModal = false;
+                  })
+              }
+              .width('100%')
+              .padding(16)
+              .alignItems(HorizontalAlign.Start)
             }
             .width('88%')
-            .padding(16)
+            .constraintSize({ maxWidth: 440, maxHeight: '84%' })
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
-            .alignItems(HorizontalAlign.Start)
             .onClick(() => {
             })
           }
@@ -1304,17 +2151,45 @@ export struct ThreadPage {
         if (this.showJumpModal) {
           Column() {
             Column({ space: 12 }) {
-              Text('快速跳页')
+              Text('快速跳转')
                 .fontSize(16)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(getTheme(this.isDark).textPrimary)
               Text(
-                this.onlyAuthor
-                  ? `当前仅看作者第 ${this.page} 页`
-                  : `当前第 ${this.page} 页，共 ${this.totalPages} 页`
+                this.filterAuthorId > 0
+                  ? `当前仅看 @${this.filterAuthorName} 第 ${this.page} 页`
+                  : `当前第 ${this.page} 页，共 ${this.totalPages} 页（共 ${this.replyCount + 1} 楼）`
               )
                 .fontSize(12)
                 .fontColor(getTheme(this.isDark).textSecondary)
+
+              Row({ space: 8 }) {
+                Button('按页码')
+                  .fontSize(12)
+                  .height(30)
+                  .layoutWeight(1)
+                  .backgroundColor(
+                    this.jumpMode === 'page' ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
+                  )
+                  .fontColor(this.jumpMode === 'page' ? Color.White : getTheme(this.isDark).textPrimary)
+                  .onClick(() => {
+                    this.jumpMode = 'page';
+                    this.jumpInput = '';
+                  })
+                Button('按楼层号')
+                  .fontSize(12)
+                  .height(30)
+                  .layoutWeight(1)
+                  .backgroundColor(
+                    this.jumpMode === 'floor' ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
+                  )
+                  .fontColor(this.jumpMode === 'floor' ? Color.White : getTheme(this.isDark).textPrimary)
+                  .onClick(() => {
+                    this.jumpMode = 'floor';
+                    this.jumpInput = '';
+                  })
+              }
+              .width('100%')
 
               Row({ space: 8 }) {
                 Button('首页')
@@ -1326,7 +2201,7 @@ export struct ThreadPage {
                   .onClick(() => {
                     this.jumpToPage(1);
                   })
-                if (!this.onlyAuthor && this.totalPages > 1) {
+                if (this.filterAuthorId === 0 && this.totalPages > 1) {
                   Button(`末页 (${this.totalPages})`)
                     .fontSize(13)
                     .height(34)
@@ -1342,7 +2217,9 @@ export struct ThreadPage {
 
               Row({ space: 8 }) {
                 TextInput({
-                  placeholder: this.onlyAuthor ? '输入目标页码' : `1 - ${this.totalPages}`,
+                  placeholder: this.jumpMode === 'floor'
+                    ? '输入楼层号（如 50）'
+                    : (this.filterAuthorId > 0 ? '输入目标页码' : `1 - ${this.totalPages}`),
                   text: this.jumpInput
                 })
                   .type(InputType.Number)
@@ -1380,6 +2257,7 @@ export struct ThreadPage {
                 })
             }
             .width('86%')
+            .constraintSize({ maxWidth: 420 })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
@@ -1397,76 +2275,11 @@ export struct ThreadPage {
         }
 
         if (this.activeLinkUrl.length > 0) {
-          Column() {
-            Column({ space: 12 }) {
-              Text(
-                parseLkongUrl(this.activeLinkUrl).kind !== LkongLinkKind.NONE
-                  ? '龙空站内链接'
-                  : '帖子链接'
-              )
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(getTheme(this.isDark).textPrimary)
-              Text(this.activeLinkUrl)
-                .fontSize(13)
-                .fontColor(getTheme(this.isDark).textSecondary)
-                .lineHeight(20)
-                .width('100%')
-              Row({ space: 8 }) {
-                Button('关闭')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                  .fontColor(getTheme(this.isDark).textSecondary)
-                  .onClick(() => {
-                    this.activeLinkUrl = '';
-                  })
-                Button('复制链接')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(
-                    parseLkongUrl(this.activeLinkUrl).kind !== LkongLinkKind.NONE
-                      ? getTheme(this.isDark).accentBg
-                      : getTheme(this.isDark).accentSolid
-                  )
-                  .fontColor(
-                    parseLkongUrl(this.activeLinkUrl).kind !== LkongLinkKind.NONE
-                      ? getTheme(this.isDark).accent
-                      : Color.White
-                  )
-                  .onClick(() => {
-                    this.copyActiveLink();
-                  })
-                if (parseLkongUrl(this.activeLinkUrl).kind !== LkongLinkKind.NONE) {
-                  Button('应用内打开')
-                    .fontSize(13)
-                    .height(36)
-                    .layoutWeight(1)
-                    .backgroundColor(getTheme(this.isDark).accentSolid)
-                    .fontColor(Color.White)
-                    .onClick(() => {
-                      this.openActiveLkongLink();
-                    })
-                }
-              }
-              .width('100%')
+          LinkActionDialog({
+            url: this.activeLinkUrl,
+            onClose: () => {
+              this.activeLinkUrl = '';
             }
-            .width('86%')
-            .padding(16)
-            .backgroundColor(getTheme(this.isDark).cardBg)
-            .borderRadius(14)
-            .alignItems(HorizontalAlign.Start)
-            .onClick(() => {
-            })
-          }
-          .width('100%')
-          .height('100%')
-          .backgroundColor('#80000000')
-          .justifyContent(FlexAlign.Center)
-          .onClick(() => {
-            this.activeLinkUrl = '';
           })
         }
 
@@ -1494,8 +2307,11 @@ export struct ThreadPage {
         this.tid = params.tid === undefined ? 0 : params.tid;
         this.fallbackTitle = params.title === undefined ? '' : params.title;
         const paramPid = params.pid === undefined ? '' : params.pid;
+        const paramPage = params.page === undefined ? 1 : params.page;
         this.pendingScrollPid = paramPid;
         this.highlightPid = paramPid;
+        this.initialPageParam = paramPage > 0 ? paramPage : 1;
+        this.hasExplicitTargetParam = paramPid.length > 0 || paramPage > 1;
       }
       const existingSeq = AppStorage.get<number>(KEY_THREAD_REFRESH_SEQ);
       this.lastRefreshSeq = existingSeq === undefined ? 0 : existingSeq;
@@ -1510,20 +2326,25 @@ export struct ThreadPage {
       const refreshTid = AppStorage.get<number>(KEY_THREAD_REFRESH_TID);
       if (seq !== undefined && seq > this.lastRefreshSeq && refreshTid === this.tid && this.tid > 0) {
         this.lastRefreshSeq = seq;
-        this.onlyAuthor = false;
+        this.filterAuthorId = 0;
+        this.filterAuthorName = '';
+        this.reverseOrder = false;
         const refreshPid = AppStorage.get<string>(KEY_THREAD_REFRESH_PID);
         const refreshLou = AppStorage.get<number>(KEY_THREAD_REFRESH_LOU);
         if (refreshPid !== undefined && refreshPid.length > 0) {
           this.pendingScrollPid = refreshPid;
           this.highlightPid = refreshPid;
+          this.loadPage(this.page, false, refreshPid);
         } else if (refreshLou !== undefined && refreshLou > 0) {
-          this.page = Math.max(1, Math.ceil(refreshLou / POSTS_PER_PAGE));
+          const targetPage = Math.max(1, Math.ceil(refreshLou / POSTS_PER_PAGE));
+          this.loadPage(targetPage, false);
+        } else {
+          this.loadPage(this.page, false);
         }
-        this.loadPage();
         return;
       }
       if (this.needLogin && CookieStore.getInstance().hasCookie()) {
-        this.loadPage();
+        this.loadPage(this.page, false, this.pendingScrollPid);
       }
     })
     .onBackPressed(() => {
@@ -1535,8 +2356,20 @@ export struct ThreadPage {
         this.activeLinkUrl = '';
         return true;
       }
+      if (this.showReportModal) {
+        if (!this.reportSubmitting) {
+          this.showReportModal = false;
+        }
+        return true;
+      }
+      if (this.moreTarget !== null) {
+        this.moreTarget = null;
+        return true;
+      }
       if (this.showRateModal) {
-        this.showRateModal = false;
+        if (!this.rateSubmitting) {
+          this.showRateModal = false;
+        }
         return true;
       }
       if (this.showFavoriteModal) {

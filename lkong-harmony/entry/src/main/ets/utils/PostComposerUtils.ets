@@ -1,10 +1,11 @@
 import { NoticeCount, UploadedImage } from '../model/Models';
-import { pickArray, pickBoolean, pickNumber, pickObject, pickString } from '../network/JsonUtils';
+import { asRecord, pickArray, pickBoolean, pickNumber, pickObject, pickString } from '../network/JsonUtils';
+import { AppConfig } from './AppConfig';
 import { parsePostBlocks } from './ContentUtils';
 
-const EMOTION_BASE_URL = 'https://image.lkong.com/bq/em';
-const UPLOADED_IMAGE_BASE_URL = 'https://images.lkong.com/images/';
 const HIGHLIGHT_COLORS: string[] = ['', '红', '橙', '黄', '绿', '青', '蓝', '紫', '粉'];
+const MAX_RECENT_EMOTIONS: number = 18;
+const recentEmotionIds: number[] = [];
 
 export interface EmotionGroup {
   name: string;
@@ -51,6 +52,16 @@ export const EMOTION_GROUPS: EmotionGroup[] = [
   }
 ];
 
+export interface MentionRef {
+  uid: number;
+  name: string;
+}
+
+export interface TextEditResult {
+  text: string;
+  caret: number;
+}
+
 interface SlateTextLeaf {
   text: string;
 }
@@ -58,6 +69,18 @@ interface SlateTextLeaf {
 interface SlateEmotionNode {
   type: string;
   id: number;
+}
+
+interface SlateMentionNode {
+  type: string;
+  uid: number;
+  name: string;
+}
+
+interface SlateLinkNode {
+  type: string;
+  url: string;
+  children: Object[];
 }
 
 interface SlateParagraphNode {
@@ -72,29 +95,81 @@ interface SlateImageNode {
   height: number;
 }
 
+export function recordRecentEmotion(id: number): void {
+  if (id <= 0) {
+    return;
+  }
+  const idx = recentEmotionIds.indexOf(id);
+  if (idx >= 0) {
+    recentEmotionIds.splice(idx, 1);
+  }
+  recentEmotionIds.unshift(id);
+  if (recentEmotionIds.length > MAX_RECENT_EMOTIONS) {
+    recentEmotionIds.length = MAX_RECENT_EMOTIONS;
+  }
+}
+
+export function getRecentEmotions(): number[] {
+  const copy: number[] = [];
+  for (const id of recentEmotionIds) {
+    copy.push(id);
+  }
+  return copy;
+}
+
 export function emotionImageUrl(id: number): string {
-  return `${EMOTION_BASE_URL}${id}.gif`;
+  return `${AppConfig.EMOTION_BASE_URL}${id}.gif`;
 }
 
 export function uploadedImageUrl(key: string): string {
-  return `${UPLOADED_IMAGE_BASE_URL}${key}.jpg`;
+  return `${AppConfig.IMAGE_BASE_URL}${key}.jpg`;
 }
 
 export function formatEmotionToken(id: number): string {
   return `[em${id}]`;
 }
 
-export function removeLastTokenOrChar(text: string): string {
+export function insertTextAt(text: string, caretIndex: number, insertion: string): TextEditResult {
+  const safePos = Math.max(0, Math.min(text.length, caretIndex));
+  const nextText = text.slice(0, safePos) + insertion + text.slice(safePos);
+  return {
+    text: nextText,
+    caret: safePos + insertion.length
+  };
+}
+
+export function removeTokenOrCharAt(text: string, caretIndex: number): TextEditResult {
   if (text.length === 0) {
-    return '';
+    return { text: '', caret: 0 };
   }
-  const tokenMatch = /\[em\d+\]$/.exec(text);
-  if (tokenMatch !== null) {
-    return text.slice(0, text.length - tokenMatch[0].length);
+  const safePos = Math.max(0, Math.min(text.length, caretIndex));
+  if (safePos === 0) {
+    return { text: text, caret: 0 };
   }
-  const chars = Array.from(text);
-  chars.pop();
-  return chars.join('');
+  const before = text.slice(0, safePos);
+  const after = text.slice(safePos);
+  const emMatch = /\[em\d+\]$/.exec(before);
+  if (emMatch !== null) {
+    const nextPos = safePos - emMatch[0].length;
+    return { text: before.slice(0, nextPos) + after, caret: nextPos };
+  }
+  const imgMatch = /\[img:\d+\]$/.exec(before);
+  if (imgMatch !== null) {
+    const nextPos = safePos - imgMatch[0].length;
+    return { text: before.slice(0, nextPos) + after, caret: nextPos };
+  }
+  const chars = Array.from(before);
+  const removed = chars.pop();
+  const removedLen = removed !== undefined ? removed.length : 1;
+  const nextPos = Math.max(0, safePos - removedLen);
+  return {
+    text: chars.join('') + after,
+    caret: nextPos
+  };
+}
+
+export function removeLastTokenOrChar(text: string): string {
+  return removeTokenOrCharAt(text, text.length).text;
 }
 
 export function hasPublishableContent(rawText: string, images: UploadedImage[]): boolean {
@@ -109,57 +184,52 @@ export function hasPublishableContent(rawText: string, images: UploadedImage[]):
   return false;
 }
 
-export function buildPostContentJson(rawText: string, images: UploadedImage[]): string {
+/**
+ * 将编辑页正文、表情 `[em{id}]`、提及 `@用户名`（需在 mentionRefs 中存在 uid 映射）、
+ * 链接 `[文本](https://...)` 与内联图片占位 `[img:N]` 序列化为龙空官方 Slate JSON 块数组。
+ * 若正文未使用 `[img:N]` 占位，则未被引用的附件图片依次附于文末。
+ */
+export function buildPostContentJson(
+  rawText: string,
+  images: UploadedImage[],
+  mentionRefs: MentionRef[] = []
+): string {
   const normalized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const lines = normalized.split('\n');
   while (lines.length > 0 && lines[lines.length - 1].trim().length === 0) {
     lines.pop();
   }
 
+  const mentionMap = new Map<string, number>();
+  for (const ref of mentionRefs) {
+    if (ref.uid > 0 && ref.name.length > 0) {
+      mentionMap.set(ref.name, ref.uid);
+    }
+  }
+
+  const usedImageIndices = new Set<number>();
   const blocks: Object[] = [];
+
   for (const line of lines) {
-    const children: Object[] = [];
-    const tokenRegex = /\[em(\d+)\]/g;
-    let lastIndex = 0;
-    let match: RegExpExecArray | null = tokenRegex.exec(line);
-    while (match !== null) {
-      if (match.index > lastIndex) {
-        const textPart: SlateTextLeaf = {
-          text: line.slice(lastIndex, match.index)
+    const trimmedLine = line.trim();
+    const standaloneImg = /^\[img:(\d+)\]$/.exec(trimmedLine);
+    if (standaloneImg !== null) {
+      const idx = Number(standaloneImg[1]) - 1;
+      if (!isNaN(idx) && idx >= 0 && idx < images.length && images[idx].key.length > 0) {
+        usedImageIndices.add(idx);
+        const img = images[idx];
+        const imageNode: SlateImageNode = {
+          type: 'image',
+          imageKey: img.key,
+          width: img.width > 0 ? img.width : 0,
+          height: img.height > 0 ? img.height : 0
         };
-        children.push(textPart);
+        blocks.push(imageNode);
+        continue;
       }
-      const emotionId = Number(match[1]);
-      if (!isNaN(emotionId) && emotionId > 0) {
-        const emotionNode: SlateEmotionNode = {
-          type: 'emotion',
-          id: emotionId
-        };
-        children.push(emotionNode);
-      } else {
-        const fallbackLeaf: SlateTextLeaf = {
-          text: match[0]
-        };
-        children.push(fallbackLeaf);
-      }
-      lastIndex = match.index + match[0].length;
-      match = tokenRegex.exec(line);
     }
 
-    if (lastIndex < line.length) {
-      const tailLeaf: SlateTextLeaf = {
-        text: line.slice(lastIndex)
-      };
-      children.push(tailLeaf);
-    }
-
-    if (children.length === 0) {
-      const emptyLeaf: SlateTextLeaf = {
-        text: ''
-      };
-      children.push(emptyLeaf);
-    }
-
+    const children = parseInlineLineToSlateChildren(line, mentionMap);
     const paragraphNode: SlateParagraphNode = {
       type: 'paragraph',
       children: children
@@ -167,7 +237,11 @@ export function buildPostContentJson(rawText: string, images: UploadedImage[]): 
     blocks.push(paragraphNode);
   }
 
-  for (const img of images) {
+  for (let i = 0; i < images.length; i++) {
+    if (usedImageIndices.has(i)) {
+      continue;
+    }
+    const img = images[i];
     if (img.key.length === 0) {
       continue;
     }
@@ -181,9 +255,7 @@ export function buildPostContentJson(rawText: string, images: UploadedImage[]): 
   }
 
   if (blocks.length === 0) {
-    const emptyLeaf: SlateTextLeaf = {
-      text: ''
-    };
+    const emptyLeaf: SlateTextLeaf = { text: '' };
     const emptyParagraph: SlateParagraphNode = {
       type: 'paragraph',
       children: [emptyLeaf]
@@ -192,6 +264,68 @@ export function buildPostContentJson(rawText: string, images: UploadedImage[]): 
   }
 
   return JSON.stringify(blocks);
+}
+
+function parseInlineLineToSlateChildren(line: string, mentionMap: Map<string, number>): Object[] {
+  const children: Object[] = [];
+  // 匹配：[em123] | [文本](https://...) | @用户名
+  const tokenRegex = /\[em(\d+)\]|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|@([^\s@\[,，。！？!?;；:：()（）]+)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null = tokenRegex.exec(line);
+
+  while (match !== null) {
+    if (match.index > lastIndex) {
+      const textPart: SlateTextLeaf = { text: line.slice(lastIndex, match.index) };
+      children.push(textPart);
+    }
+
+    if (match[1] !== undefined) {
+      const emotionId = Number(match[1]);
+      if (!isNaN(emotionId) && emotionId > 0) {
+        const emotionNode: SlateEmotionNode = { type: 'emotion', id: emotionId };
+        children.push(emotionNode);
+      } else {
+        const fallbackLeaf: SlateTextLeaf = { text: match[0] };
+        children.push(fallbackLeaf);
+      }
+    } else if (match[2] !== undefined && match[3] !== undefined) {
+      const linkLeaf: SlateTextLeaf = { text: match[2] };
+      const linkNode: SlateLinkNode = {
+        type: 'link',
+        url: match[3],
+        children: [linkLeaf]
+      };
+      children.push(linkNode);
+    } else if (match[4] !== undefined) {
+      const mentionName = match[4];
+      const uid = mentionMap.get(mentionName);
+      if (uid !== undefined && uid > 0) {
+        const mentionNode: SlateMentionNode = {
+          type: 'mention',
+          uid: uid,
+          name: mentionName
+        };
+        children.push(mentionNode);
+      } else {
+        const plainMention: SlateTextLeaf = { text: match[0] };
+        children.push(plainMention);
+      }
+    }
+
+    lastIndex = match.index + match[0].length;
+    match = tokenRegex.exec(line);
+  }
+
+  if (lastIndex < line.length) {
+    const tailLeaf: SlateTextLeaf = { text: line.slice(lastIndex) };
+    children.push(tailLeaf);
+  }
+
+  if (children.length === 0) {
+    const emptyLeaf: SlateTextLeaf = { text: '' };
+    children.push(emptyLeaf);
+  }
+  return children;
 }
 
 export function formatNoticeUnreadBadge(count: number): string {
@@ -217,9 +351,17 @@ export function getVisibleUnreadTotal(count: NoticeCount | null): number {
 export interface EditablePostContent {
   text: string;
   images: UploadedImage[];
+  mentions: MentionRef[];
+  lossWarnings: string[];
 }
 
 function extractImageKeyFromUrl(rawUrl: string): string {
+  const lower = rawUrl.trim().toLowerCase();
+  if (!lower.startsWith('https://images.lkong.com/images/') &&
+    !lower.startsWith('http://images.lkong.com/images/') &&
+    !lower.startsWith('//images.lkong.com/images/')) {
+    return '';
+  }
   const match = /\/images\/([^./?#]+)(?:\.[a-z0-9]+)?(?:[?#]|$)/i.exec(rawUrl);
   return match !== null ? match[1] : '';
 }
@@ -233,7 +375,78 @@ function extractEmotionIdFromUrl(rawUrl: string): number {
   return isNaN(id) ? 0 : id;
 }
 
-function extractEditableLine(node: Object): string {
+class EditExtractState {
+  lines: string[] = [];
+  images: UploadedImage[] = [];
+  mentions: MentionRef[] = [];
+  mentionUidSet: Set<string> = new Set<string>();
+  warningSet: Set<string> = new Set<string>();
+  hasInterleavedImage: boolean = false;
+  seenTextAfterImage: boolean = false;
+
+  addWarning(label: string): void {
+    this.warningSet.add(label);
+  }
+
+  addMention(uid: number, name: string): void {
+    if (uid > 0 && name.length > 0 && !this.mentionUidSet.has(name)) {
+      this.mentionUidSet.add(name);
+      this.mentions.push({ uid: uid, name: name });
+    }
+  }
+
+  addImageFromNode(rec: Record<string, Object>, attrs: Record<string, Object>, emitPlaceholder: boolean): void {
+    let key = pickString(rec, ['imageKey']);
+    if (key.length === 0) {
+      key = pickString(attrs, ['imageKey']);
+    }
+    let rawUrl = pickString(rec, ['url', 'src']);
+    if (rawUrl.length === 0) {
+      rawUrl = pickString(attrs, ['url', 'src']);
+    }
+    if (key.length === 0 && rawUrl.length > 0) {
+      key = extractImageKeyFromUrl(rawUrl);
+    }
+    if (key.length === 0) {
+      this.addWarning('外链/非官方图床图片');
+      return;
+    }
+    let width = pickNumber(rec, ['width']);
+    if (width <= 0) {
+      width = pickNumber(attrs, ['width']);
+    }
+    let height = pickNumber(rec, ['height']);
+    if (height <= 0) {
+      height = pickNumber(attrs, ['height']);
+    }
+    this.images.push({ key: key, width: width, height: height });
+    if (emitPlaceholder) {
+      this.lines.push(`[img:${this.images.length}]`);
+    }
+  }
+}
+
+function checkNodeRichWarnings(rec: Record<string, Object>, state: EditExtractState): void {
+  if (
+    pickBoolean(rec, ['bold']) ||
+    pickBoolean(rec, ['italic']) ||
+    pickBoolean(rec, ['underline']) ||
+    pickBoolean(rec, ['strike', 'strikethrough']) ||
+    pickBoolean(rec, ['code'])
+  ) {
+    state.addWarning('加粗/斜体/下划线等文字格式');
+  }
+  const marks = pickArray(rec, ['marks']);
+  for (const rawMark of marks) {
+    const mark = asRecord(rawMark);
+    const mt = pickString(mark, ['type']);
+    if (mt === 'bold' || mt === 'italic' || mt === 'underline' || mt === 'strike' || mt === 'strikethrough' || mt === 'code') {
+      state.addWarning('加粗/斜体/下划线等文字格式');
+    }
+  }
+}
+
+function extractInlineNode(node: Object, state: EditExtractState): string {
   if (node === null || node === undefined) {
     return '';
   }
@@ -243,13 +456,15 @@ function extractEditableLine(node: Object): string {
   if (Array.isArray(node)) {
     const parts: string[] = [];
     for (const item of node as Object[]) {
-      parts.push(extractEditableLine(item));
+      parts.push(extractInlineNode(item, state));
     }
     return parts.join('');
   }
-  const rec = node as Record<string, Object>;
+  const rec = asRecord(node);
+  checkNodeRichWarnings(rec, state);
   const type = pickString(rec, ['type']);
   const attrs = pickObject(rec, ['attrs']);
+
   if (type === 'emotion' || type === 'emoji') {
     let eid = pickNumber(rec, ['id']);
     if (eid <= 0) {
@@ -258,35 +473,197 @@ function extractEditableLine(node: Object): string {
     if (eid > 0) {
       return formatEmotionToken(eid);
     }
-    const url = pickString(rec, ['url', 'src']);
+    let url = pickString(rec, ['url', 'src']);
+    if (url.length === 0) {
+      url = pickString(attrs, ['url', 'src']);
+    }
     const urlId = extractEmotionIdFromUrl(url);
     return urlId > 0 ? formatEmotionToken(urlId) : '[表情]';
+  }
+  if (type === 'mention') {
+    let uid = pickNumber(rec, ['uid', 'id']);
+    if (uid <= 0) {
+      uid = pickNumber(attrs, ['id', 'uid']);
+    }
+    let name = pickString(rec, ['name', 'label']);
+    if (name.length === 0) {
+      name = pickString(attrs, ['label', 'name']);
+    }
+    if (name.length > 0) {
+      state.addMention(uid, name);
+      return `@${name}`;
+    }
+    return '';
+  }
+  if (type === 'link') {
+    let url = pickString(rec, ['url', 'href']);
+    if (url.length === 0) {
+      url = pickString(attrs, ['url', 'href']);
+    }
+    const children = pickArray(rec, ['children', 'content']);
+    const parts: string[] = [];
+    for (const child of children) {
+      parts.push(extractInlineNode(child, state));
+    }
+    const label = parts.join('').trim();
+    if (url.length > 0 && label.length > 0 && label !== url) {
+      return `[${label}](${url})`;
+    }
+    if (url.length > 0) {
+      return `[${url}](${url})`;
+    }
+    return label;
+  }
+  if (type === 'image') {
+    // 嵌套在段落/列表/引用内的图片不再静默丢失
+    state.addImageFromNode(rec, attrs, false);
+    return state.images.length > 0 ? `\n[img:${state.images.length}]\n` : '';
   }
   if (type === 'hardBreak' || type === 'hard_break') {
     return '\n';
   }
+  if (type === 'poll') {
+    state.addWarning('投票卡片');
+    return '';
+  }
+  if (type === 'video') {
+    state.addWarning('视频嵌入');
+    return '';
+  }
+
   const children = pickArray(rec, ['children', 'content']);
   if (children.length > 0) {
     const parts: string[] = [];
     for (const child of children) {
-      parts.push(extractEditableLine(child));
+      parts.push(extractInlineNode(child, state));
     }
     return parts.join('');
   }
-  return pickString(rec, ['text']);
+  const text = pickString(rec, ['text']);
+  // 处理 TipTap link mark
+  const marks = pickArray(rec, ['marks']);
+  for (const rawMark of marks) {
+    const mark = asRecord(rawMark);
+    if (pickString(mark, ['type']) === 'link') {
+      const mAttrs = pickObject(mark, ['attrs']);
+      const href = pickString(mAttrs, ['href', 'url']);
+      if (href.length > 0 && text.length > 0) {
+        return `[${text}](${href})`;
+      }
+    }
+  }
+  return text;
+}
+
+function collectEditableBlock(item: Object, state: EditExtractState): void {
+  if (item === null || item === undefined || typeof item !== 'object') {
+    return;
+  }
+  const rec = asRecord(item);
+  const type = pickString(rec, ['type']);
+  const attrs = pickObject(rec, ['attrs']);
+  const children = pickArray(rec, ['children', 'content']);
+
+  if (type === 'image') {
+    state.addImageFromNode(rec, attrs, true);
+    return;
+  }
+  if (type === 'poll') {
+    state.addWarning('投票卡片');
+    return;
+  }
+  if (type === 'video') {
+    state.addWarning('视频嵌入');
+    return;
+  }
+  if (type === 'divider' || type === 'horizontalRule' || type === 'horizontal_rule') {
+    state.addWarning('分割线');
+    state.lines.push('---');
+    return;
+  }
+  if (type === 'heading' || type === 'heading-one' || type === 'heading-two' || type === 'heading-three') {
+    state.addWarning('标题样式');
+    state.lines.push(extractInlineNode(item, state));
+    return;
+  }
+  if (type === 'code-block' || type === 'codeBlock' || type === 'code_block') {
+    state.addWarning('代码块样式');
+    if (children.length > 0) {
+      for (const child of children) {
+        state.lines.push(extractInlineNode(child, state));
+      }
+    } else {
+      state.lines.push(extractInlineNode(item, state));
+    }
+    return;
+  }
+  if (type === 'blockquote' || type === 'block-quote') {
+    state.addWarning('引用块样式');
+    if (children.length > 0) {
+      for (const child of children) {
+        collectEditableBlock(child, state);
+      }
+    } else {
+      state.lines.push(extractInlineNode(item, state));
+    }
+    return;
+  }
+  if (
+    type === 'bulleted-list' || type === 'bulletList' || type === 'bullet_list' ||
+    type === 'numbered-list' || type === 'orderedList' || type === 'ordered_list'
+  ) {
+    state.addWarning('列表排版');
+    for (const child of children) {
+      collectEditableBlock(child, state);
+    }
+    return;
+  }
+  if (type === 'list-item' || type === 'listItem' || type === 'list_item') {
+    if (children.length > 0) {
+      let hasBlockChild = false;
+      for (const child of children) {
+        const cRec = asRecord(child);
+        const cType = pickString(cRec, ['type']);
+        if (cType === 'paragraph' || cType === 'image') {
+          hasBlockChild = true;
+          break;
+        }
+      }
+      if (hasBlockChild) {
+        for (const child of children) {
+          collectEditableBlock(child, state);
+        }
+      } else {
+        state.lines.push(extractInlineNode(item, state));
+      }
+    } else {
+      state.lines.push(extractInlineNode(item, state));
+    }
+    return;
+  }
+
+  const line = extractInlineNode(item, state);
+  if (state.images.length > 0 && line.trim().length > 0) {
+    state.seenTextAfterImage = true;
+  }
+  state.lines.push(line);
 }
 
 /**
- * 将已发布帖子的 Slate JSON（或旧帖 HTML）还原为 ComposePage 可编辑的纯文本 + [em{id}] + 图片附件列表。
+ * 将已发布帖子的 Slate JSON（或旧帖 HTML）安全还原为 ComposePage 可编辑格式：
+ * - 完整保留 `@mention`（带 uid 映射）、`[文本](url)` 链接、`[em{id}]` 表情及嵌套图片；
+ * - 若图片原本夹杂在正文中间，保留 `[img:N]` 占位确保保存后不乱序；若所有图片原本都在文末，则清理末尾占位使正文清爽；
+ * - 汇总任何无法无损保留的富文本/特殊节点到 `lossWarnings` 供编辑页提前预警。
  */
 export function parseEditablePostContent(raw: string): EditablePostContent {
-  const images: UploadedImage[] = [];
+  const state = new EditExtractState();
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
-    return { text: '', images: images };
+    return { text: '', images: [], mentions: [], lossWarnings: [] };
   }
 
-  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+  const first = trimmed.charAt(0);
+  if (first === '[' || first === '{' || first === '"') {
     try {
       let parsed = JSON.parse(trimmed) as Object;
       if (typeof parsed === 'string') {
@@ -297,47 +674,26 @@ export function parseEditablePostContent(raw: string): EditablePostContent {
       }
       const rootNodes: Object[] = Array.isArray(parsed)
         ? (parsed as Object[])
-        : pickArray(parsed as Record<string, Object>, ['content', 'children']);
+        : pickArray(asRecord(parsed), ['content', 'children']);
       if (rootNodes.length > 0) {
-        const lines: string[] = [];
         for (const item of rootNodes) {
-          if (item === null || item === undefined || typeof item !== 'object') {
-            continue;
-          }
-          const rec = item as Record<string, Object>;
-          const type = pickString(rec, ['type']);
-          const attrs = pickObject(rec, ['attrs']);
-          if (type === 'image') {
-            let key = pickString(rec, ['imageKey']);
-            if (key.length === 0) {
-              key = pickString(attrs, ['imageKey']);
-            }
-            if (key.length === 0) {
-              const url = pickString(rec, ['url', 'src']);
-              key = extractImageKeyFromUrl(url.length > 0 ? url : pickString(attrs, ['url', 'src']));
-            }
-            if (key.length > 0) {
-              let width = pickNumber(rec, ['width']);
-              if (width <= 0) {
-                width = pickNumber(attrs, ['width']);
-              }
-              let height = pickNumber(rec, ['height']);
-              if (height <= 0) {
-                height = pickNumber(attrs, ['height']);
-              }
-              images.push({
-                key: key,
-                width: width,
-                height: height
-              });
-            }
-            continue;
-          }
-          lines.push(extractEditableLine(item));
+          collectEditableBlock(item, state);
         }
+        // 若图片全部在文末（没有出现在文字中间），去掉末尾 [img:N] 占位，保持用户熟悉的清爽编辑体验
+        if (!state.seenTextAfterImage) {
+          while (state.lines.length > 0 && /^\[img:\d+\]$/.test(state.lines[state.lines.length - 1].trim())) {
+            state.lines.pop();
+          }
+        }
+        const warnings: string[] = [];
+        state.warningSet.forEach((w: string) => {
+          warnings.push(w);
+        });
         return {
-          text: lines.join('\n'),
-          images: images
+          text: state.lines.join('\n'),
+          images: state.images,
+          mentions: state.mentions,
+          lossWarnings: warnings
         };
       }
     } catch (error) {
@@ -351,12 +707,22 @@ export function parseEditablePostContent(raw: string): EditablePostContent {
     if (blk.kind === 'image') {
       const key = extractImageKeyFromUrl(blk.imageUrl);
       if (key.length > 0) {
-        images.push({
+        state.images.push({
           key: key,
           width: blk.imageWidth,
           height: blk.imageHeight
         });
+      } else {
+        state.addWarning('外链/非官方图床图片');
       }
+      continue;
+    }
+    if (blk.kind === 'poll') {
+      state.addWarning('投票卡片');
+      continue;
+    }
+    if (blk.kind === 'video') {
+      state.addWarning('视频嵌入');
       continue;
     }
     const lineParts: string[] = [];
@@ -364,15 +730,23 @@ export function parseEditablePostContent(raw: string): EditablePostContent {
       if (inline.kind === 'emotion') {
         const eid = extractEmotionIdFromUrl(inline.url);
         lineParts.push(eid > 0 ? formatEmotionToken(eid) : inline.text);
+      } else if (inline.href.length > 0) {
+        lineParts.push(`[${inline.text}](${inline.href})`);
       } else {
         lineParts.push(inline.text);
       }
     }
     fallbackLines.push(lineParts.join(''));
   }
+  const warnings: string[] = [];
+  state.warningSet.forEach((w: string) => {
+    warnings.push(w);
+  });
   return {
     text: fallbackLines.join('\n'),
-    images: images
+    images: state.images,
+    mentions: state.mentions,
+    lossWarnings: warnings
   };
 }
 
@@ -448,7 +822,13 @@ export function formatModifyActionText(key: string, args: Record<string, Object>
     return undo ? '取消精华' : '添加精华';
   }
   if (key === 'modifyPostLongjing') {
-    return num > 0 ? `奖励${num}龙晶` : `扣除${0 - num}龙晶`;
+    if (num > 0) {
+      return `奖励${num}龙晶`;
+    }
+    if (num < 0) {
+      return `扣除${0 - num}龙晶`;
+    }
+    return '调整龙晶';
   }
   if (key === 'modifyPostCensor') {
     return '通过审核';

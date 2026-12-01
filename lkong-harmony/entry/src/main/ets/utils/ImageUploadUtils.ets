@@ -3,16 +3,12 @@ import { fileIo } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { ApiError, ErrorKind, UploadedImage } from '../model/Models';
 import { LkongApi } from '../network/LkongApi';
+import { detectImageFormat } from './ImageFormatUtils';
 
 const MAX_IMAGE_FILE_BYTES: number = 15 * 1024 * 1024;
 const COMPRESS_THRESHOLD_BYTES: number = 2 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: number = 1920;
-
-interface ImageFileSpec {
-  fileName: string;
-  contentType: string;
-  isGif: boolean;
-}
+const READ_CHUNK_SIZE: number = 256 * 1024;
 
 export async function pickImageUris(maxCount: number): Promise<string[]> {
   const safeCount = Math.max(1, Math.min(9, maxCount));
@@ -33,69 +29,33 @@ export async function pickImageUris(maxCount: number): Promise<string[]> {
   return uris;
 }
 
-function detectImageFileSpec(buffer: ArrayBuffer, uri: string): ImageFileSpec {
-  const bytes = new Uint8Array(buffer);
-  // GIF87a / GIF89a
-  if (
-    bytes.length >= 4 &&
-    bytes[0] === 0x47 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x38
-  ) {
-    return {
-      fileName: 'upload.gif',
-      contentType: 'image/gif',
-      isGif: true
-    };
+/**
+ * 异步循环读取文件完整字节，避免单次 readSync 截断及阻塞 UI 线程。
+ */
+async function readAllBytesAsync(fd: number, expectedSize: number): Promise<ArrayBuffer> {
+  const result = new Uint8Array(expectedSize);
+  let offset = 0;
+  while (offset < expectedSize) {
+    const remaining = expectedSize - offset;
+    const chunkLen = remaining < READ_CHUNK_SIZE ? remaining : READ_CHUNK_SIZE;
+    const chunk = new ArrayBuffer(chunkLen);
+    const readBytes = await fileIo.read(fd, chunk, { offset: offset, length: chunkLen });
+    if (readBytes <= 0) {
+      break;
+    }
+    result.set(new Uint8Array(chunk, 0, readBytes), offset);
+    offset += readBytes;
   }
-  // PNG
-  if (
-    bytes.length >= 4 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4E &&
-    bytes[3] === 0x47
-  ) {
-    return {
-      fileName: 'upload.png',
-      contentType: 'image/png',
-      isGif: false
-    };
+  if (offset === expectedSize) {
+    return result.buffer;
   }
-  // WEBP (RIFF....WEBP)
-  if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return {
-      fileName: 'upload.webp',
-      contentType: 'image/webp',
-      isGif: false
-    };
-  }
-  if (uri.toLowerCase().endsWith('.gif')) {
-    return {
-      fileName: 'upload.gif',
-      contentType: 'image/gif',
-      isGif: true
-    };
-  }
-  return {
-    fileName: 'upload.jpg',
-    contentType: 'image/jpeg',
-    isGif: false
-  };
+  return result.slice(0, offset).buffer;
 }
 
-export async function prepareAndUploadImage(uri: string): Promise<UploadedImage> {
+export async function prepareAndUploadImage(
+  uri: string,
+  shouldContinue?: () => boolean
+): Promise<UploadedImage> {
   if (uri.length === 0) {
     throw new ApiError(ErrorKind.UNKNOWN, '图片路径无效。');
   }
@@ -106,8 +66,8 @@ export async function prepareAndUploadImage(uri: string): Promise<UploadedImage>
   let packer: image.ImagePacker | null = null;
 
   try {
-    file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-    const stat = fileIo.statSync(file.fd);
+    file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
+    const stat = await fileIo.stat(file.fd);
     if (stat.size <= 0) {
       throw new ApiError(ErrorKind.UNKNOWN, '图片文件为空。');
     }
@@ -115,24 +75,38 @@ export async function prepareAndUploadImage(uri: string): Promise<UploadedImage>
       throw new ApiError(ErrorKind.UNKNOWN, '图片大小不能超过 15MB。');
     }
 
-    const rawBuffer = new ArrayBuffer(stat.size);
-    const readLen = fileIo.readSync(file.fd, rawBuffer);
-    const effectiveBuffer = readLen === stat.size ? rawBuffer : rawBuffer.slice(0, readLen);
-    const spec = detectImageFileSpec(effectiveBuffer, uri);
+    const effectiveBuffer = await readAllBytesAsync(file.fd, stat.size);
+    if (effectiveBuffer.byteLength === 0) {
+      throw new ApiError(ErrorKind.UNKNOWN, '读取图片内容失败。');
+    }
+
+    const spec = detectImageFormat(effectiveBuffer, uri);
 
     // GIF 保持原图直传，防止丢帧。
     if (spec.isGif) {
-      return await LkongApi.getInstance().uploadImageBytes(effectiveBuffer, spec.fileName, spec.contentType);
+      return await LkongApi.getInstance().uploadImageBytes(
+        effectiveBuffer,
+        spec.fileName,
+        spec.contentType,
+        shouldContinue
+      );
     }
 
-    imageSource = image.createImageSource(file.fd);
+    // 直接基于内存 ArrayBuffer 创建 ImageSource，彻底规避 FD 已到 EOF 的问题。
+    imageSource = image.createImageSource(effectiveBuffer);
     const info = await imageSource.getImageInfo();
     const origW = info.size.width;
     const origH = info.size.height;
     const maxDim = Math.max(origW, origH);
 
-    if (maxDim <= MAX_IMAGE_DIMENSION && effectiveBuffer.byteLength <= COMPRESS_THRESHOLD_BYTES) {
-      return await LkongApi.getInstance().uploadImageBytes(effectiveBuffer, spec.fileName, spec.contentType);
+    // 非 HEIC/HEIF 且尺寸与体积都在阈值内，直接原图上传（保留透明 PNG 等无损质量）。
+    if (!spec.isHeif && maxDim <= MAX_IMAGE_DIMENSION && effectiveBuffer.byteLength <= COMPRESS_THRESHOLD_BYTES) {
+      return await LkongApi.getInstance().uploadImageBytes(
+        effectiveBuffer,
+        spec.fileName,
+        spec.contentType,
+        shouldContinue
+      );
     }
 
     let targetW = origW;
@@ -153,7 +127,23 @@ export async function prepareAndUploadImage(uri: string): Promise<UploadedImage>
       quality: 85
     };
     const packedBuffer = await packer.packToData(pixelMap, packOpts);
-    return await LkongApi.getInstance().uploadImageBytes(packedBuffer, 'upload.jpg', 'image/jpeg');
+
+    // 若非 HEIC/HEIF 且尺寸未超限，且重编码后反而变大，则回退原图上传
+    if (!spec.isHeif && maxDim <= MAX_IMAGE_DIMENSION && packedBuffer.byteLength >= effectiveBuffer.byteLength) {
+      return await LkongApi.getInstance().uploadImageBytes(
+        effectiveBuffer,
+        spec.fileName,
+        spec.contentType,
+        shouldContinue
+      );
+    }
+
+    return await LkongApi.getInstance().uploadImageBytes(
+      packedBuffer,
+      'upload.jpg',
+      'image/jpeg',
+      shouldContinue
+    );
   } catch (error) {
     if (error instanceof ApiError) {
       throw error;
@@ -163,25 +153,29 @@ export async function prepareAndUploadImage(uri: string): Promise<UploadedImage>
     if (packer !== null) {
       try {
         await packer.release();
-      } catch (e) {
+      } catch (releaseErr) {
+        // 忽略释放异常。
       }
     }
     if (pixelMap !== null) {
       try {
         await pixelMap.release();
-      } catch (e) {
+      } catch (releaseErr) {
+        // 忽略释放异常。
       }
     }
     if (imageSource !== null) {
       try {
         await imageSource.release();
-      } catch (e) {
+      } catch (releaseErr) {
+        // 忽略释放异常。
       }
     }
     if (file !== null) {
       try {
-        fileIo.closeSync(file);
-      } catch (e) {
+        await fileIo.close(file);
+      } catch (closeErr) {
+        // 忽略关闭异常。
       }
     }
   }
