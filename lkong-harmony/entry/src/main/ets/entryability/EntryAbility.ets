@@ -15,20 +15,41 @@
 
 import { AbilityConstant, Configuration, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { window } from '@kit.ArkUI';
+import { KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { BlocklistPrefs } from '../store/BlocklistPrefs';
+import { CookieStore } from '../store/CookieStore';
 import { DisplayPrefs } from '../store/DisplayPrefs';
 import { PunchPrefs } from '../store/PunchPrefs';
-import { KEY_APP_FOREGROUND_SEQ } from '../utils/AppConfig';
+import { KEY_APP_FOREGROUND_SEQ, KEY_PENDING_EXTERNAL_URL } from '../utils/AppConfig';
+import { WindowHelper } from '../utils/WindowHelper';
 
 const DOMAIN = 0x0000;
+const LOG_TAG = 'LkongApp';
 
 export default class EntryAbility extends UIAbility {
-  onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+  private handleIncomingWant(want: Want): void {
+    const uri = want.uri;
+    if (uri !== undefined && uri.length > 0) {
+      AppStorage.setOrCreate(KEY_PENDING_EXTERNAL_URL, uri);
+    }
+  }
+
+  onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     DisplayPrefs.getInstance().ensureInit(this.context, this.context.config.colorMode).catch(() => {
     });
     PunchPrefs.getInstance().ensureInit(this.context).catch(() => {
     });
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onCreate');
+    CookieStore.getInstance().ensureInit(this.context).catch(() => {
+    });
+    BlocklistPrefs.getInstance().ensureInit(this.context).catch(() => {
+    });
+    this.handleIncomingWant(want);
+    hilog.info(DOMAIN, LOG_TAG, '%{public}s', 'Ability onCreate');
+  }
+
+  onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    this.handleIncomingWant(want);
+    hilog.info(DOMAIN, LOG_TAG, '%{public}s', 'Ability onNewWant');
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
@@ -36,36 +57,41 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onDestroy');
+    hilog.info(DOMAIN, LOG_TAG, '%{public}s', 'Ability onDestroy');
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    // Main window is created, set main page for this ability
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageCreate');
+    hilog.info(DOMAIN, LOG_TAG, '%{public}s', 'Ability onWindowStageCreate');
 
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
-        hilog.error(DOMAIN, 'testTag', 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
+        hilog.error(DOMAIN, LOG_TAG, 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
         return;
       }
-      hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
+      try {
+        const mainWindow = windowStage.getMainWindowSync();
+        WindowHelper.getInstance().setMainWindow(mainWindow);
+        WindowHelper.getInstance().applyThemeSystemBar(DisplayPrefs.getInstance().isDarkEffective());
+        mainWindow.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+      } catch (winErr) {
+        hilog.error(DOMAIN, LOG_TAG, 'Failed to configure main window: %{public}s', JSON.stringify(winErr));
+      }
+      hilog.info(DOMAIN, LOG_TAG, 'Succeeded in loading the content.');
     });
   }
 
   onWindowStageDestroy(): void {
-    // Main window is destroyed, release UI related resources
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageDestroy');
+    WindowHelper.getInstance().setMainWindow(null);
+    hilog.info(DOMAIN, LOG_TAG, '%{public}s', 'Ability onWindowStageDestroy');
   }
 
   onForeground(): void {
-    // Ability has brought to foreground
     const prev = AppStorage.get<number>(KEY_APP_FOREGROUND_SEQ);
     AppStorage.setOrCreate(KEY_APP_FOREGROUND_SEQ, (prev === undefined ? 0 : prev) + 1);
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onForeground');
+    hilog.info(DOMAIN, LOG_TAG, '%{public}s', 'Ability onForeground');
   }
 
   onBackground(): void {
-    // Ability has back to background
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onBackground');
+    hilog.info(DOMAIN, LOG_TAG, '%{public}s', 'Ability onBackground');
   }
 }

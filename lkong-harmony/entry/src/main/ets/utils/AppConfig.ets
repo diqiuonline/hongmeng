@@ -9,14 +9,19 @@ export const KEY_USER_FOLLOW_SEQ: string = 'lkong_user_follow_seq';
 export const KEY_AUTO_PUNCH_ENABLED: string = 'lkong_auto_punch_enabled';
 export const KEY_AUTO_PUNCH_LAST_NOTE: string = 'lkong_auto_punch_last_note';
 export const KEY_APP_FOREGROUND_SEQ: string = 'lkong_app_foreground_seq';
+export const KEY_SESSION_EPOCH: string = 'lkong_session_epoch';
+export const KEY_BLOCKLIST_SEQ: string = 'lkong_blocklist_seq';
+export const KEY_PENDING_EXTERNAL_URL: string = 'lkong_pending_external_url';
 
 export class AppConfig {
   static readonly APP_NAME: string = '龙空客户端';
-  static readonly APP_VERSION: string = '1.5.0';
+  static readonly APP_VERSION: string = '1.6.0';
   static readonly API_URL: string = 'https://api.lkong.com/api';
   static readonly UPLOAD_URL: string = 'https://images.lkong.com/upload';
+  static readonly IMAGE_BASE_URL: string = 'https://images.lkong.com/images/';
+  static readonly EMOTION_BASE_URL: string = 'https://image.lkong.com/bq/em';
   static readonly DISCLAIMER: string =
-    '本应用为非官方第三方客户端，仅用于个人学习与本地测试，不对外分发。';
+    '本应用为龙的天空论坛非官方第三方开源客户端（GPL-3.0），与官方无隶属或授权关系，仅提供源码供技术学习与交流。';
   static readonly COOKIE_NOTICE: string =
-    '登录态以 Cookie 形式仅保存在本机。请勿把 Cookie 分享给他人。';
+    '登录态仅在本机安全存储（不参与云备份），不保存账号密码，请勿将 Cookie 分享给他人。';
 }

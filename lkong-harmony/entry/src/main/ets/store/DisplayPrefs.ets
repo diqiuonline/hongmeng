@@ -7,6 +7,7 @@ import {
   KEY_THEME_MODE,
   ThemeMode
 } from '../utils/Theme';
+import { WindowHelper } from '../utils/WindowHelper';
 
 const PREF_NAME = 'lkong_display';
 const KEY_STORED_THEME = 'theme_mode';
@@ -18,10 +19,13 @@ const KEY_STORED_FONT_SIZE = 'font_size';
 export class DisplayPrefs {
   private static instance: DisplayPrefs = new DisplayPrefs();
   private prefs: preferences.Preferences | null = null;
+  private initPromise: Promise<void> | null = null;
   private initialized: boolean = false;
   private systemIsDark: boolean = false;
   private themeMode: string = ThemeMode.SYSTEM;
   private fontSize: number = FontSizePreset.STANDARD;
+  private themeMutatedInMemory: boolean = false;
+  private fontMutatedInMemory: boolean = false;
 
   private constructor() {
     this.syncAppStorage();
@@ -34,29 +38,53 @@ export class DisplayPrefs {
   async ensureInit(context: common.Context, initialColorMode?: ConfigurationConstant.ColorMode): Promise<void> {
     if (initialColorMode !== undefined) {
       this.systemIsDark = initialColorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+      this.syncAppStorage();
     }
 
     if (this.initialized) {
       this.syncAppStorage();
       return;
     }
+    if (this.initPromise !== null) {
+      await this.initPromise;
+      this.syncAppStorage();
+      return;
+    }
 
+    this.initPromise = this.doInit(context);
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
+
+  private async doInit(context: common.Context): Promise<void> {
+    let loadedOk = false;
     try {
       this.prefs = await preferences.getPreferences(context, { name: PREF_NAME });
       const storedTheme = String(await this.prefs.get(KEY_STORED_THEME, ThemeMode.SYSTEM));
-      this.themeMode = normalizeThemeMode(storedTheme);
+      if (!this.themeMutatedInMemory) {
+        this.themeMode = normalizeThemeMode(storedTheme);
+      }
       const storedFont = Number(await this.prefs.get(KEY_STORED_FONT_SIZE, FontSizePreset.STANDARD));
-      this.fontSize = normalizeFontSize(storedFont);
+      if (!this.fontMutatedInMemory) {
+        this.fontSize = normalizeFontSize(storedFont);
+      }
+      loadedOk = true;
     } catch (error) {
       this.prefs = null;
     }
 
-    this.initialized = true;
+    if (loadedOk) {
+      this.initialized = true;
+    }
     this.applyColorMode(context);
     this.syncAppStorage();
   }
 
   async setThemeMode(context: common.Context, mode: string): Promise<void> {
+    this.themeMutatedInMemory = true;
     this.themeMode = normalizeThemeMode(mode);
     this.applyColorMode(context);
     this.syncAppStorage();
@@ -72,6 +100,7 @@ export class DisplayPrefs {
   }
 
   async setFontSize(size: number): Promise<void> {
+    this.fontMutatedInMemory = true;
     this.fontSize = normalizeFontSize(size);
     this.syncAppStorage();
 
@@ -129,9 +158,11 @@ export class DisplayPrefs {
   }
 
   private syncAppStorage(): void {
+    const dark = this.isDarkEffective();
     AppStorage.setOrCreate(KEY_THEME_MODE, this.themeMode);
     AppStorage.setOrCreate(KEY_FONT_SIZE, this.fontSize);
-    AppStorage.setOrCreate(KEY_IS_DARK, this.isDarkEffective());
+    AppStorage.setOrCreate(KEY_IS_DARK, dark);
+    WindowHelper.getInstance().applyThemeSystemBar(dark);
   }
 }
 

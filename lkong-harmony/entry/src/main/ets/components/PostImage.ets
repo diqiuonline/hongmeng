@@ -1,7 +1,7 @@
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
 
 /**
- * 帖子正文图片块：保留原图纵横比、提供占位/加载失败点击重试，并支持点击全屏预览。
+ * 帖子正文图片块：按设备像素密度正确换算小图宽度，深色模式提供透明图友好衬底，支持点击重试与全屏看图。
  */
 @Component
 export struct PostImage {
@@ -14,7 +14,7 @@ export struct PostImage {
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
   @State aspectRatioValue: number = 0;
-  @State naturalWidth: number = 0;
+  @State naturalWidthVp: number = 0;
   @State loaded: boolean = false;
   @State failed: boolean = false;
   @State retryTick: number = 0;
@@ -30,32 +30,49 @@ export struct PostImage {
     this.initDimensions();
   }
 
+  private pxToVpSafe(px: number): number {
+    try {
+      return this.getUIContext().px2vp(px);
+    } catch (e) {
+      return Math.round(px / 3);
+    }
+  }
+
   private initDimensions(): void {
     if (this.initialWidth > 0 && this.initialHeight > 0) {
-      this.naturalWidth = this.initialWidth;
+      this.naturalWidthVp = this.pxToVpSafe(this.initialWidth);
       this.aspectRatioValue = clampRatio(this.initialWidth / this.initialHeight);
     } else {
-      this.naturalWidth = 0;
+      this.naturalWidthVp = 0;
       this.aspectRatioValue = 0;
     }
   }
 
   private buildSourceUrl(): string {
-    if (this.retryTick === 0) {
+    // 含查询参数的 URL（可能是带签名的外链）不拼接 &_r= 防止签名失效
+    if (this.retryTick === 0 || this.url.includes('?')) {
       return this.url;
     }
-    return this.url.includes('?') ? `${this.url}&_r=${this.retryTick}` : `${this.url}?_r=${this.retryTick}`;
+    return `${this.url}?_r=${this.retryTick}`;
   }
 
   private computeWidth(): Length {
-    if (this.naturalWidth > 0 && this.naturalWidth < 260 && this.aspectRatioValue > 0) {
-      return Math.max(64, Math.round(this.naturalWidth * 0.65));
+    if (this.naturalWidthVp > 0 && this.naturalWidthVp < 260 && this.aspectRatioValue > 0) {
+      return Math.max(64, Math.round(this.naturalWidthVp));
     }
     return '100%';
   }
 
   private computeAspectRatio(): number {
-    return this.aspectRatioValue > 0 ? this.aspectRatioValue : 1.6;
+    return this.aspectRatioValue > 0 ? this.aspectRatioValue : 1.5;
+  }
+
+  private imageBackdropColor(): string | Color {
+    if (!this.loaded) {
+      return getTheme(this.isDark).surfaceMuted;
+    }
+    // 深色模式下保留柔和浅灰衬底，避免黑字透明背景 PNG 融进纯黑底色不可读
+    return this.isDark ? '#2F333C' : Color.Transparent;
   }
 
   build() {
@@ -81,10 +98,10 @@ export struct PostImage {
         .aspectRatio(this.computeAspectRatio())
         .objectFit(ImageFit.Contain)
         .borderRadius(8)
-        .backgroundColor(this.loaded ? Color.Transparent : getTheme(this.isDark).surfaceMuted)
+        .backgroundColor(this.imageBackdropColor())
         .onComplete((event) => {
           if (event !== undefined && event.width > 0 && event.height > 0) {
-            this.naturalWidth = event.width;
+            this.naturalWidthVp = this.pxToVpSafe(event.width);
             this.aspectRatioValue = clampRatio(event.width / event.height);
             this.loaded = true;
           }
@@ -101,7 +118,7 @@ export struct PostImage {
 
 function clampRatio(ratio: number): number {
   if (!isFinite(ratio) || ratio <= 0) {
-    return 1.6;
+    return 1.5;
   }
   if (ratio < 0.3) {
     return 0.3;

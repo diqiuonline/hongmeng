@@ -6,6 +6,44 @@
 
 ## 版本变更记录
 
+### [1.6.0] - 2026-11-30
+
+#### 新增（Added）
+- **书评广场 · 书单广场 · 龙空书库全套模块**：
+  - 新增 `pages/BookHubPage.ets`（3 Tab 左右滑动切换：书评广场「推荐/最新」、书单广场「综合/最多收藏/最新 + 我收藏的书单」、龙空书库「动态分类 + 排序/连载状态/字数多维筛选」）。
+  - 新增 `pages/BookDetailPage.ets`（书籍详情、1～5 星 `RateBook` 官方打分、写书评 `CreateBookReview`、书评点赞/踩与原站链接操作）、`pages/BookListDetailPage.ets`（书单详情与云端收藏/取消收藏 `FavoriteBookList`）及 `pages/BookReviewDetailPage.ets`（书评详情楼层阅读、点赞/踩与回复联动）。
+  - `SearchPage.ets` 新增第 4 个「书籍」搜索 Tab（接入 `SearchBooks`），支持直达 `BookDetailPage`。
+- **账号安全与资料管理（`AccountSecurityPage`）**：
+  - 新增 `pages/AccountSecurityPage.ets`，接入 `GetMyAccountBindInfo`、`ChangeGender`、`SendIdentityVerifyCode`、`VerifyIdentityCode`、`ChangePassword`、`SendNewEmailCode`、`ChangeUserEmail`、`SendNewPhoneCode`、`ChangeUserPhone`，完整支持性别修改、两步身份验证改密码与换绑邮箱/手机号（含 60s 倒计时与原密码校验）。
+- **社交互动与内容治理补齐**：
+  - 新增 `pages/UserRelationPage.ets`（关注 / 粉丝 / TA 的版块 3 Tab 分页列表与快捷关注/取关），打通 `UserProfilePage` 顶部统计直达。
+  - 新增 `components/PollCard.ets` 并在 `ThreadPage.ets` 接入 `VotePoll`，原生支持单选/多选/限时投票展示与提交。
+  - 新增 `store/BlocklistPrefs.ets`，接入官方云端黑名单（`UserBlacklist` / `BlockUser` / `DelBlacklistUser`）与本机关键词屏蔽，覆盖热帖、版块、帖子楼层（折叠可临时展开查看）及搜索结果；帖子楼层「更多」菜单与个人主页新增官方举报（`CreateReportPost` / `CreateReportUser`）。
+  - `ForumPage.ets` 接入版块头部信息与官方关注版块（`FollowForum`）、本机「置顶常用」快捷切换及可折叠置顶帖区。
+- **帖子阅读、编辑与系统级增强**：
+  - 新增 `store/ReadingHistoryPrefs.ets`，自动记录阅读进度并在进帖时展示「上次读到第 N 页」一键续读条；`ThreadPage` 新增倒序看帖、跳页/跳楼层号、点击引用跳转原楼层、版块直达、楼层文本与直链复制及只看指定楼层作者。
+  - `ComposePage.ets` 新增光标处插入表情与 `@提及`（接入 `QuickSearchUsers` 联想）、离开未保存确认弹窗、附件缩略图预览/调序、编辑超长历史标题保护及富文本非纯文本节点无损编辑警告。
+  - `LoginPage.ets` 新增「Cookie 导入登录」折叠面板；`SettingsPage.ets` 新增「屏蔽与黑名单管理」及「本地数据与缓存」管理（沙箱缓存大小统计/清理与草稿/搜索历史/阅读进度/版块排序清理）。
+  - 新增 `utils/WindowHelper.ets` 与系统级适配：深色/浅色及全屏看图状态栏图标联动、`KeyboardAvoidMode.RESIZE` 输入法避让、平板适配（`deviceTypes: ["phone", "tablet"]`）以及 `https://www.lkong.com` / `m.lkong.com` / `lkong.com` 外部深链唤起（`onCreate` + `onNewWant`）。
+
+#### 修复与加固（Fixed & Security）
+- **会话凭据与备份安全加固**：
+  - `CookieStore.ets` 升级为优先使用系统关键资产存储（`@kit.AssetStoreKit` / HUKS）加密保存 `EGG_SESS`，旧版明文 `Preferences` 自动迁移并清空；`backup_config.json` 将 `allowToBackupRestore` 设为 `false`，禁止登录态进入系统云备份。
+  - 统一 `logoutAndClearSession` 登出与会话失效清理链路，引入 `KEY_SESSION_EPOCH` 全局刷新信号，避免换号/过期时各页面残留上一账号数据与内存缓存；`DraftPrefs.ets` 按 UID 隔离并增加 30 条 / 30 天上限与写入串行化。
+- **网络、解析与图片处理修复**：
+  - `HttpClient.ets` 补充 `401/403` 自动清理过期会话、登录/刷新路径与普通请求分离、4xx/5xx 分类错误提示及上传 `AUTH` 失效感知；新增 `ImageFormatUtils.ets` 校验图片魔数与真实扩展名，修复 `ImageSaveUtils.ets`、`ImageUploadUtils.ets`（含临时文件泄漏修复与透明 PNG/WebP 编码安全）及 `PostImage.ets` 重试加载链路。
+  - `GraphqlParser.ets`、`ContentUtils.ets` 与 `TimeUtils.ets` 全面修复数组容错、`em0` 表情解析、HTML 实体与多标签解析、内联链接点击穿透、相对时间与毫秒/秒时间戳兼容；`LkongLinkUtils.ets` 扩展兼容书籍/书单/书评/版块/用户全站路径并提供完整链接外链确认弹窗（`LinkActionDialog.ets`）。
+- **核心交互页稳定性与性能重构**：
+  - 拆分通用组件 `BasicDataSource.ets`、`PaginationBar.ets`、`HotThreadCard.ets`、`UserPostCard.ets`，将 `ForumPage`、`ThreadPage`、`MessageChatPage` 列表升级为 `LazyForEach` 虚拟化复用。
+  - 修复 `MessageChatPage` 历史加载锚点漂移、15s 可见态轮询与多行输入/表情面板；修复 `NotificationsPage` 重复拉取未读计数、竞态覆盖、触底自动翻页与系统通知详情查看；修复 `SearchPage` 搜索竞态、高亮键冲突与单条历史删除；修复 `FavoritesPage` / `FavoriteDetailPage` 写操作返回值校验、删空末页自动回退与孤儿条目移除；修复 `UserProfilePage` 异步身份判断与 Tab 同步。
+
+#### 变更（Changed）
+- 升级 `AppScope/app.json5` 至 `1.6.0`（`versionCode: 1006000`、`vendor: "nihaoa"`），同步更新 `AppConfig.APP_VERSION` 为 `'1.6.0'` 与 `string.json` 模块描述；清理工程中残留的 `testTag` 日志标签。
+- 优化 `scripts/build_low_cpu.py` 与 `scripts/rebuild_and_sign.py`：支持通过 `DEVECO_STUDIO_HOME` / 常见安装路径自动探测 DevEco Studio 目录，消除硬编码路径重复并为签名脚本补充 `--stop-daemon` 选项。
+- 同步更新 `lkong-harmony/README.md`、`lkong-harmony/CHANGELOG.md` 与仓库根 `README.md`。
+
+---
+
 ### [1.5.0] - 2026-11-28
 
 #### 新增（Added）
@@ -185,9 +223,10 @@
 | **v1.0.2** | 2026-11-21 | 已内测发版 | 首页每日签到、楼层图文混排、UUID `pid` 与删楼翻页修复 |
 | **v1.1.0** | 2026-11-22 ~ 2026-11-24 | 已内测发版（已部署真机） | 只看作者、快速跳页、富文本样式与链接复制、深色模式与字号调节 |
 | **v1.2.0** | 2026-11-23 | 已实装 | 首页底部 4 TabBar（版块/热帖/常用/我的）、版块置顶与自定义排序、搜索、纯云端收藏夹、个人资料页、引用楼层展示 |
-| **v1.3.0** | 2026-11-24 | 已实装 | 统一 `ComposePage` 发新帖/回帖/引用回复、官方表情面板与相册传图、楼层龙币评分（展示+提交）、站内消息通知与未读红点、`pid` 楼层定位高亮 |
+| **v1.3.0** | 2026-11-24 | 已实装（已部署真机） | 统一 `ComposePage` 发新帖/回帖/引用回复、官方表情面板与相册传图、楼层龙币评分（展示+提交）、站内消息通知与未读红点、`pid` 楼层定位高亮 |
 | **v1.4.0** | 2026-11-24 | 已实装（已部署真机） | 多图看图缩放与 `SaveButton` 保存相册、私信会话与聊天、楼层编辑、版块筛选、关注与 `twoWay` 二次验证、`Navigation` + `UIContext` 零废弃告警迁移 |
-| **v1.5.0** | 2026-11-28 | 代码已开发待真机验证 | 多 Tab 左右滑动切换、版块「热帖」今日热门 Tab、每日自动签到、个人主页「帖子」与「精华」详情展开及楼层直达 |
+| **v1.5.0** | 2026-11-28 | 已实装 | 多 Tab 左右滑动切换、版块「热帖」今日热门 Tab、每日自动签到、个人主页「帖子」与「精华」详情展开及楼层直达 |
+| **v1.6.0** | 2026-11-30 | 已实装（待真机验收） | AssetStore 加密凭据、全站 P0/P1 稳定性与虚拟列表重构、投票/举报/云端黑名单/版块关注/关注粉丝页、书评/书单/书库全套模块、账号安全与绑定管理、平板与深链适配 |
 
 ---
 
@@ -201,14 +240,23 @@
 - **用户资料页**：点击任意作者或本人入口查看基础信息、等级与统计、主题列表与云端收藏分组。
 - **引用楼层展示**：在 `postListComponent` 接入 `quote` 字段，并在楼层正文前展示被引用楼层卡片（支持已删提示与长内容展开/收起）。
 
-#### 2. v1.3.0 — 论坛基础互动能力（2026-11-24，代码已开发待真机验证）
+#### 2. v1.3.0 — 论坛基础互动能力（2026-11-24，已实装）
 - **统一编辑页（`ComposePage`）与本地草稿**：发新帖（标题限 26 字）、回复主题与引用回复共用独立编辑页，支持实时预览与仅本机 `Preferences` 自动暂存草稿。
 - **龙空官方表情面板**：接入悠嘻猴、悠嘻猴2、洋葱头、洋葱头2 共 154 个官方表情，点击插入 `[em{id}]` 并自动序列化为官网 Slate JSON 格式。
 - **系统相册选图与图床上传**：通过 `PhotoViewPicker` 免权限选图并压缩后直传 `https://images.lkong.com/upload`（GIF 原图直传）。
 - **楼层龙币评分**：在 `PostCard` 展示已有评分汇总与明细，并通过 `Rate` mutation 提交龙币评分。
 - **站内消息通知中心与楼层定位**：新增 `NotificationsPage` 与首页未读红点角标（通知 / `@我` / 评分 / 粉丝），并支持 `pid` 精确定位与高亮目标楼层。
 
-#### 3. v1.4.0 — 看图增强、完整互动与架构清理（2026-11-24，代码已开发待真机验证）
+#### 3. v1.4.0 — 看图增强、完整互动与架构清理（2026-11-24，已实装）
 - **看图体验升级**：新增 `ImageViewerOverlay` 与 `ImageSaveUtils`，支持同页多图 `Swiper` 左右切换、双指捏合缩放、双击放大/复位及 `SaveButton` 免写权限保存原图与 GIF 至系统相册。
 - **私信、楼层编辑、筛选、关注与二次验证**：打通 `MessageChatPage` 站内私信收发/删消息、`ComposePage` 编辑已有楼层、`ForumPage` 全部/精选/最新筛选、`FollowUser` 关注/回关及 `TwoWayLogin` 二次验证。
 - **HarmonyOS SDK 废弃 API 清零与体验增强**：全面重构为 `Navigation + NavPathStack` + `UIContext`，消除所有旧版 `router`、`promptAction`、`getContext` 告警；补充站内链接应用内打开、原生下拉刷新、帖子回顶与严格串行请求排队。
+
+#### 4. v1.5.0 — 全站滑动导航、自动签到与个人回帖详情（2026-11-28，已实装）
+- **全站多 Tab 左右滑动**：首页、版块页、个人主页与通知中心统一接入原生 `Tabs` 滑动切换；版块页补充「热门（今日热门）」Tab。
+- **每日自动签到与个人回帖详情**：新增 `PunchPrefs` 支持冷启动/跨天前台自动签到；个人主页扩展「帖子」「精华」Tab 与富文本详情展开、原帖 `pid` 直达。
+
+#### 5. v1.6.0 — 安全加固、全站能力补全与系统适配（2026-11-30，已实装）
+- **安全与稳定性**：`AssetStoreKit` / HUKS 加密保存会话、禁用云备份、`KEY_SESSION_EPOCH` 跨页会话隔离、虚拟化列表（`LazyForEach`）、无损编辑告警与全站竞态/内存清理。
+- **社区与内容补全**：版块关注/置顶帖、投票提交、举报与云端黑名单 + 本机关键词屏蔽、关注/粉丝/关注版块页、倒序看帖与阅读进度续读、`@提及` 联想、书评/书单/龙空书库全套模块及账号安全与绑定管理。
+- **系统适配**：手机与平板双端声明、深浅/看图状态栏图标协调、键盘 `RESIZE` 避让与 `lkong.com` 外部深链唤起。

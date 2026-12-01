@@ -1,7 +1,11 @@
-import { common } from '@kit.AbilityKit';
+import { bundleManager, common } from '@kit.AbilityKit';
+import { pasteboard } from '@kit.BasicServicesKit';
+import { AppConfig } from './AppConfig';
+
+let cachedVersionName: string = '';
 
 /**
- * 统一封装基于 UIContext 的提示与宿主 Context 获取，替代已废弃的全局 promptAction / getContext。
+ * 统一封装基于 UIContext 的提示、剪贴板、宿主 Context 与应用版本读取。
  */
 export function showToast(uiContext: UIContext, message: string): void {
   try {
@@ -12,5 +16,54 @@ export function showToast(uiContext: UIContext, message: string): void {
 }
 
 export function getHostContext(uiContext: UIContext): common.Context {
-  return uiContext.getHostContext() as common.Context;
+  const ctx = uiContext.getHostContext();
+  if (ctx === undefined || ctx === null) {
+    throw new Error('Host context unavailable');
+  }
+  return ctx as common.Context;
+}
+
+export function getHostContextOrNull(uiContext: UIContext): common.Context | null {
+  try {
+    const ctx = uiContext.getHostContext();
+    if (ctx === undefined || ctx === null) {
+      return null;
+    }
+    return ctx as common.Context;
+  } catch (error) {
+    return null;
+  }
+}
+
+export async function copyTextToClipboard(uiContext: UIContext, text: string, successToast: string): Promise<boolean> {
+  if (text.length === 0) {
+    return false;
+  }
+  try {
+    const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+    await pasteboard.getSystemPasteboard().setData(data);
+    if (successToast.length > 0) {
+      showToast(uiContext, successToast);
+    }
+    return true;
+  } catch (error) {
+    showToast(uiContext, '复制失败，请稍后重试');
+    return false;
+  }
+}
+
+export function getAppVersionName(): string {
+  if (cachedVersionName.length > 0) {
+    return cachedVersionName;
+  }
+  try {
+    const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+    if (info.versionName.length > 0) {
+      cachedVersionName = info.versionName;
+      return cachedVersionName;
+    }
+  } catch (error) {
+    // 回退至静态默认版本号。
+  }
+  return AppConfig.APP_VERSION;
 }

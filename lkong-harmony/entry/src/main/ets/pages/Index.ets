@@ -1,12 +1,22 @@
 import { ApiError, CurrentUser, ErrorKind, Forum, HotThread, NoticeCount, PunchInfo } from '../model/Models';
 import { LkongApi } from '../network/LkongApi';
+import { BlocklistPrefs } from '../store/BlocklistPrefs';
 import { CookieStore } from '../store/CookieStore';
 import { DisplayPrefs } from '../store/DisplayPrefs';
 import { ForumOrderPrefs } from '../store/ForumOrderPrefs';
 import { PunchPrefs } from '../store/PunchPrefs';
 import { ForumCard } from '../components/ForumCard';
+import { HotThreadCard } from '../components/HotThreadCard';
+import { navigateByLkongUrl } from '../components/LinkActionDialog';
 import { StateView } from '../components/StateView';
-import { KEY_APP_FOREGROUND_SEQ, KEY_AUTO_PUNCH_ENABLED, KEY_NOTICE_COUNT_DIRTY } from '../utils/AppConfig';
+import {
+  KEY_APP_FOREGROUND_SEQ,
+  KEY_AUTO_PUNCH_ENABLED,
+  KEY_BLOCKLIST_SEQ,
+  KEY_NOTICE_COUNT_DIRTY,
+  KEY_PENDING_EXTERNAL_URL,
+  KEY_SESSION_EPOCH
+} from '../utils/AppConfig';
 import {
   AppNavigator,
   ForumRouteParams,
@@ -19,6 +29,11 @@ import { formatNoticeUnreadBadge, getVisibleUnreadTotal } from '../utils/PostCom
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
 import { formatClockTime, getLocalDateKey } from '../utils/TimeUtils';
 import { getHostContext, showToast } from '../utils/UiUtils';
+import { AccountSecurityPage } from './AccountSecurityPage';
+import { BookDetailPage } from './BookDetailPage';
+import { BookHubPage } from './BookHubPage';
+import { BookListDetailPage } from './BookListDetailPage';
+import { BookReviewDetailPage } from './BookReviewDetailPage';
 import { ComposePage } from './ComposePage';
 import { FavoriteDetailPage } from './FavoriteDetailPage';
 import { FavoritesPage } from './FavoritesPage';
@@ -30,10 +45,11 @@ import { SearchPage } from './SearchPage';
 import { SettingsPage } from './SettingsPage';
 import { ThreadPage } from './ThreadPage';
 import { UserProfilePage } from './UserProfilePage';
+import { UserRelationPage } from './UserRelationPage';
 
 /**
  * 首页与全应用 Navigation 根容器：底部 4 TabBar（版块 / 热帖 / 常用 / 我的），
- * 支持版块常用置顶与自定义排序、今日热帖、每日签到、下拉刷新、未读角标汇总（含私信）与功能聚合。
+ * 支持会话隔离刷新、深链外部跳转、双击底部 Tab 回顶、版块置顶排序、今日热帖屏蔽过滤与每日自动签到。
  */
 @Entry
 @Component
@@ -45,6 +61,8 @@ struct Index {
   @State pinnedForums: Forum[] = [];
   @State loading: boolean = true;
   @State forumsRefreshing: boolean = false;
+  @State pinnedRefreshing: boolean = false;
+  @State mineRefreshing: boolean = false;
   @State errorMessage: string = '';
   @State loggedIn: boolean = false;
   @State forumEditMode: boolean = false;
@@ -68,7 +86,16 @@ struct Index {
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
   @StorageProp(KEY_AUTO_PUNCH_ENABLED) autoPunchEnabled: boolean = true;
   @StorageProp(KEY_APP_FOREGROUND_SEQ) @Watch('onAppForegroundChanged') appForegroundSeq: number = 0;
+  @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChanged') sessionEpoch: number = 0;
+  @StorageProp(KEY_BLOCKLIST_SEQ) @Watch('onBlocklistChanged') blocklistSeq: number = 0;
+  @StorageProp(KEY_PENDING_EXTERNAL_URL) @Watch('onPendingExternalUrlChanged') pendingExternalUrl: string = '';
+
+  private rawHotThreads: HotThread[] = [];
   private tabsController: TabsController = new TabsController();
+  private forumsScroller: Scroller = new Scroller();
+  private hotScroller: Scroller = new Scroller();
+  private pinnedScroller: Scroller = new Scroller();
+  private mineScroller: Scroller = new Scroller();
   private bootstrapped: boolean = false;
   private lastNoticeFetchAt: number = 0;
   private lastPunchLoadedDate: string = '';
@@ -77,6 +104,10 @@ struct Index {
   onBackPress(): boolean {
     if (this.forumEditMode) {
       this.forumEditMode = false;
+      return true;
+    }
+    if (this.activeTab !== 0) {
+      this.switchTab(0);
       return true;
     }
     return false;
@@ -91,11 +122,82 @@ struct Index {
 
   onPageShow(): void {
     this.handleReturnToRoot();
+    this.consumePendingExternalUrl();
+  }
+
+  private onSessionEpochChanged(): void {
+    if (!this.bootstrapped) {
+      return;
+    }
+    const nowLoggedIn = CookieStore.getInstance().hasCookie();
+    this.loggedIn = nowLoggedIn;
+    this.avatarFailed = false;
+    this.punchInfo = null;
+    this.punchError = '';
+    this.lastPunchLoadedDate = '';
+    this.autoPunchAttemptedKey = '';
+    this.noticeCount = null;
+    this.lastNoticeFetchAt = 0;
+    this.rawHotThreads = [];
+    this.hotThreads = [];
+    this.hotLoaded = false;
+    this.hotError = '';
+    this.hotNeedLogin = false;
+
+    if (!nowLoggedIn) {
+      this.currentUser = null;
+      return;
+    }
+    this.currentUser = LkongApi.getInstance().getCachedCurrentUser();
+    this.loadForums(false);
+    this.loadPunchInfo(true);
+    this.loadNoticeCount(true);
+    if (this.activeTab === 1) {
+      this.loadHotThreads(false);
+    }
+    LkongApi.getInstance().getUserBlacklist(1).catch(() => {
+    });
+  }
+
+  private onBlocklistChanged(): void {
+    if (this.rawHotThreads.length > 0) {
+      this.hotThreads = this.filterHotThreads(this.rawHotThreads);
+    }
+  }
+
+  private onPendingExternalUrlChanged(): void {
+    if (this.bootstrapped) {
+      this.consumePendingExternalUrl();
+    }
+  }
+
+  private consumePendingExternalUrl(): void {
+    const url = AppStorage.get<string>(KEY_PENDING_EXTERNAL_URL);
+    if (url === undefined || url.trim().length === 0) {
+      return;
+    }
+    AppStorage.setOrCreate(KEY_PENDING_EXTERNAL_URL, '');
+    navigateByLkongUrl(url);
+  }
+
+  private filterHotThreads(source: HotThread[]): HotThread[] {
+    const prefs = BlocklistPrefs.getInstance();
+    const visible: HotThread[] = [];
+    for (const item of source) {
+      if (!prefs.isThreadBlocked(item.authorId, item.title)) {
+        visible.push(item);
+      }
+    }
+    return visible;
   }
 
   private handleReturnToRoot(): void {
     if (!this.bootstrapped) {
       return;
+    }
+    // 从版块页置顶常用返回时同步刷新首页置顶顺序
+    if (this.rawForums.length > 0) {
+      this.rebuildForumLists();
     }
     const nowLoggedIn = CookieStore.getInstance().hasCookie();
     if (!nowLoggedIn) {
@@ -105,6 +207,7 @@ struct Index {
       this.punchError = '';
       this.lastPunchLoadedDate = '';
       this.autoPunchAttemptedKey = '';
+      this.rawHotThreads = [];
       this.hotThreads = [];
       this.hotLoaded = false;
       this.hotError = '';
@@ -120,11 +223,11 @@ struct Index {
       this.avatarFailed = false;
       this.lastPunchLoadedDate = '';
       this.autoPunchAttemptedKey = '';
-      this.loadForums();
+      this.loadForums(false);
       this.loadPunchInfo(true);
-      this.loadNoticeCount();
+      this.loadNoticeCount(true);
       if (this.activeTab === 1) {
-        this.loadHotThreads();
+        this.loadHotThreads(false);
       }
       return;
     }
@@ -137,10 +240,10 @@ struct Index {
     const noticeDirty = AppStorage.get<boolean>(KEY_NOTICE_COUNT_DIRTY);
     if (noticeDirty === true || Date.now() - this.lastNoticeFetchAt > 30000) {
       AppStorage.setOrCreate(KEY_NOTICE_COUNT_DIRTY, false);
-      this.loadNoticeCount();
+      this.loadNoticeCount(false);
     }
     if (this.activeTab === 1 && this.hotNeedLogin && !this.hotLoading) {
-      this.loadHotThreads();
+      this.loadHotThreads(false);
     }
   }
 
@@ -151,7 +254,7 @@ struct Index {
     this.loggedIn = true;
     this.checkDailyAutoPunch();
     if (Date.now() - this.lastNoticeFetchAt > 30000) {
-      this.loadNoticeCount();
+      this.loadNoticeCount(false);
     }
   }
 
@@ -195,13 +298,17 @@ struct Index {
     await DisplayPrefs.getInstance().ensureInit(ctx);
     await ForumOrderPrefs.getInstance().ensureInit(ctx);
     await PunchPrefs.getInstance().ensureInit(ctx);
+    await BlocklistPrefs.getInstance().ensureInit(ctx);
     this.loggedIn = CookieStore.getInstance().hasCookie();
     this.bootstrapped = true;
-    await this.loadForums();
+    await this.loadForums(false);
     if (this.loggedIn) {
       await this.loadPunchInfo(true);
-      this.loadNoticeCount();
+      this.loadNoticeCount(true);
+      LkongApi.getInstance().getUserBlacklist(1).catch(() => {
+      });
     }
+    this.consumePendingExternalUrl();
   }
 
   private rebuildForumLists(): void {
@@ -219,8 +326,10 @@ struct Index {
     await this.loadForums(fromPull);
     if (this.loggedIn) {
       await this.loadPunchInfo(true);
-      this.loadNoticeCount();
+      this.loadNoticeCount(true);
     }
+    this.pinnedRefreshing = false;
+    this.mineRefreshing = false;
   }
 
   private async loadForums(fromPull: boolean = false): Promise<void> {
@@ -231,7 +340,7 @@ struct Index {
     try {
       const home = await LkongApi.getInstance().getHomeData();
       this.rawForums = home.forums;
-      this.currentUser = home.me.uid > 0 && this.loggedIn ? home.me : null;
+      this.currentUser = home.me.uid > 0 && CookieStore.getInstance().hasCookie() ? home.me : null;
       this.avatarFailed = false;
       this.rebuildForumLists();
     } catch (error) {
@@ -243,6 +352,8 @@ struct Index {
     } finally {
       this.loading = false;
       this.forumsRefreshing = false;
+      this.pinnedRefreshing = false;
+      this.mineRefreshing = false;
     }
   }
 
@@ -298,7 +409,9 @@ struct Index {
     this.hotError = '';
     this.hotNeedLogin = false;
     try {
-      this.hotThreads = await LkongApi.getInstance().getHotThreads();
+      const list = await LkongApi.getInstance().getHotThreads();
+      this.rawHotThreads = list;
+      this.hotThreads = this.filterHotThreads(list);
       this.hotLoaded = true;
     } catch (error) {
       if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
@@ -315,11 +428,16 @@ struct Index {
     }
   }
 
-  private async loadNoticeCount(): Promise<void> {
+  private async loadNoticeCount(force: boolean): Promise<void> {
     if (!CookieStore.getInstance().hasCookie()) {
       this.noticeCount = null;
       return;
     }
+    const now = Date.now();
+    if (!force && now - this.lastNoticeFetchAt < 3000) {
+      return;
+    }
+    this.lastNoticeFetchAt = now;
     try {
       this.noticeCount = await LkongApi.getInstance().getNoticeCount();
       this.lastNoticeFetchAt = Date.now();
@@ -393,13 +511,33 @@ struct Index {
     }
     this.activeTab = index;
     if (index === 1 && !this.hotLoaded && !this.hotLoading) {
-      this.loadHotThreads();
+      this.loadHotThreads(false);
+    }
+  }
+
+  private scrollActiveTabToTop(index: number): void {
+    try {
+      if (index === 0) {
+        this.forumsScroller.scrollToIndex(0, true);
+      } else if (index === 1) {
+        this.hotScroller.scrollToIndex(0, true);
+      } else if (index === 2) {
+        this.pinnedScroller.scrollToIndex(0, true);
+      } else {
+        this.mineScroller.scrollEdge(Edge.Top);
+      }
+    } catch (e) {
+      // 忽略。
     }
   }
 
   private switchTab(index: number): void {
-    this.applyTabChange(index);
+    if (index === this.activeTab) {
+      this.scrollActiveTabToTop(index);
+      return;
+    }
     this.tabsController.changeIndex(index);
+    this.applyTabChange(index);
   }
 
   private async handleTogglePin(fid: number): Promise<void> {
@@ -447,47 +585,62 @@ struct Index {
     return '龙空客户端';
   }
 
+  private exitEditModeIfNeeded(): void {
+    if (this.forumEditMode) {
+      this.forumEditMode = false;
+    }
+  }
+
   private openLogin(): void {
+    this.exitEditModeIfNeeded();
     AppNavigator.getInstance().push(Routes.LOGIN);
   }
 
   private openSettings(): void {
+    this.exitEditModeIfNeeded();
     AppNavigator.getInstance().push(Routes.SETTINGS);
   }
 
   private openSearch(): void {
+    this.exitEditModeIfNeeded();
     AppNavigator.getInstance().push(Routes.SEARCH);
   }
 
   private openFavorites(): void {
+    this.exitEditModeIfNeeded();
     AppNavigator.getInstance().push(Routes.FAVORITES);
   }
 
   private openNotifications(): void {
+    this.exitEditModeIfNeeded();
     AppNavigator.getInstance().push(Routes.NOTIFICATIONS);
   }
 
+  private openBookHub(): void {
+    this.exitEditModeIfNeeded();
+    AppNavigator.getInstance().push(Routes.BOOK_HUB);
+  }
+
+  private openAccountSecurity(): void {
+    this.exitEditModeIfNeeded();
+    AppNavigator.getInstance().push(Routes.ACCOUNT_SECURITY);
+  }
+
   private openUserProfile(uid: number, name: string): void {
-    const params: UserProfileRouteParams = {
-      uid: uid,
-      name: name
-    };
+    this.exitEditModeIfNeeded();
+    const params: UserProfileRouteParams = { uid: uid, name: name };
     AppNavigator.getInstance().push(Routes.USER_PROFILE, params);
   }
 
   private openForum(forum: Forum): void {
-    const params: ForumRouteParams = {
-      fid: forum.fid,
-      name: forum.name
-    };
+    this.exitEditModeIfNeeded();
+    const params: ForumRouteParams = { fid: forum.fid, name: forum.name };
     AppNavigator.getInstance().push(Routes.FORUM, params);
   }
 
   private openThread(tid: number, title: string): void {
-    const params: ThreadRouteParams = {
-      tid: tid,
-      title: title
-    };
+    this.exitEditModeIfNeeded();
+    const params: ThreadRouteParams = { tid: tid, title: title };
     AppNavigator.getInstance().push(Routes.THREAD, params);
   }
 
@@ -497,6 +650,8 @@ struct Index {
       LoginPage()
     } else if (name === Routes.SETTINGS) {
       SettingsPage()
+    } else if (name === Routes.ACCOUNT_SECURITY) {
+      AccountSecurityPage()
     } else if (name === Routes.SEARCH) {
       SearchPage()
     } else if (name === Routes.FAVORITES) {
@@ -509,12 +664,22 @@ struct Index {
       ThreadPage()
     } else if (name === Routes.USER_PROFILE) {
       UserProfilePage()
+    } else if (name === Routes.USER_RELATION) {
+      UserRelationPage()
     } else if (name === Routes.COMPOSE) {
       ComposePage()
     } else if (name === Routes.NOTIFICATIONS) {
       NotificationsPage()
     } else if (name === Routes.MESSAGE_CHAT) {
       MessageChatPage()
+    } else if (name === Routes.BOOK_HUB) {
+      BookHubPage()
+    } else if (name === Routes.BOOK_DETAIL) {
+      BookDetailPage()
+    } else if (name === Routes.BOOK_LIST_DETAIL) {
+      BookListDetailPage()
+    } else if (name === Routes.BOOK_REVIEW_DETAIL) {
+      BookReviewDetailPage()
     }
   }
 
@@ -589,7 +754,7 @@ struct Index {
             .backgroundColor(getTheme(this.isDark).accentBg)
             .fontColor(getTheme(this.isDark).accent)
             .onClick(() => {
-              this.loadPunchInfo();
+              this.loadPunchInfo(true);
             })
         } else if (this.punchInfo !== null && this.punchInfo.isPunch) {
           Button('已签到')
@@ -667,14 +832,8 @@ struct Index {
 
     if (this.loading) {
       Column() {
-        LoadingProgress()
-          .width(40)
-          .height(40)
-          .color(getTheme(this.isDark).accent)
-        Text('正在加载版块...')
-          .fontSize(13)
-          .fontColor(getTheme(this.isDark).textSecondary)
-          .margin({ top: 8 })
+        LoadingProgress().width(40).height(40).color(getTheme(this.isDark).accent)
+        Text('正在加载版块...').fontSize(13).fontColor(getTheme(this.isDark).textSecondary).margin({ top: 8 })
       }
       .layoutWeight(1)
       .justifyContent(FlexAlign.Center)
@@ -685,7 +844,7 @@ struct Index {
           message: this.errorMessage,
           actionText: '重试',
           onAction: () => {
-            this.loadForums();
+            this.loadForums(false);
           }
         })
       }
@@ -702,7 +861,7 @@ struct Index {
       .justifyContent(FlexAlign.Center)
     } else {
       Refresh({ refreshing: $$this.forumsRefreshing }) {
-        List({ space: 12 }) {
+        List({ space: 12, scroller: this.forumsScroller }) {
           if (!this.forumEditMode) {
             ListItem() {
               this.renderPunchOrBannerCard()
@@ -748,7 +907,11 @@ struct Index {
       }
       .layoutWeight(1)
       .onRefreshing(() => {
-        this.refreshAll(true);
+        this.loadForums(true);
+        if (this.loggedIn) {
+          this.loadPunchInfo(true);
+          this.loadNoticeCount(true);
+        }
       })
     }
   }
@@ -757,14 +920,8 @@ struct Index {
   private renderHotTab() {
     if (this.hotLoading) {
       Column() {
-        LoadingProgress()
-          .width(40)
-          .height(40)
-          .color(getTheme(this.isDark).accent)
-        Text('正在加载今日热帖...')
-          .fontSize(13)
-          .fontColor(getTheme(this.isDark).textSecondary)
-          .margin({ top: 8 })
+        LoadingProgress().width(40).height(40).color(getTheme(this.isDark).accent)
+        Text('正在加载今日热帖...').fontSize(13).fontColor(getTheme(this.isDark).textSecondary).margin({ top: 8 })
       }
       .layoutWeight(1)
       .justifyContent(FlexAlign.Center)
@@ -788,7 +945,7 @@ struct Index {
           message: this.hotError,
           actionText: '重试',
           onAction: () => {
-            this.loadHotThreads();
+            this.loadHotThreads(false);
           }
         })
       }
@@ -801,7 +958,7 @@ struct Index {
           message: '当前没有获取到今日热帖数据。',
           actionText: '刷新',
           onAction: () => {
-            this.loadHotThreads();
+            this.loadHotThreads(false);
           }
         })
       }
@@ -809,56 +966,18 @@ struct Index {
       .justifyContent(FlexAlign.Center)
     } else {
       Refresh({ refreshing: $$this.hotRefreshing }) {
-        List({ space: 10 }) {
+        List({ space: 10, scroller: this.hotScroller }) {
           ForEach(this.hotThreads, (item: HotThread, index: number) => {
             ListItem() {
-              Row({ space: 12 }) {
-                Text(`${index + 1}`)
-                  .width(28)
-                  .height(28)
-                  .borderRadius(6)
-                  .textAlign(TextAlign.Center)
-                  .fontSize(13)
-                  .fontWeight(FontWeight.Bold)
-                  .backgroundColor(
-                    index < 3 ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
-                  )
-                  .fontColor(
-                    index < 3 ? Color.White : getTheme(this.isDark).textSecondary
-                  )
-
-                Column({ space: 6 }) {
-                  Text(item.title)
-                    .width('100%')
-                    .fontSize(15)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(getTheme(this.isDark).textPrimary)
-                    .maxLines(2)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-                  if (item.authorName.length > 0) {
-                    Text(`作者：${item.authorName}`)
-                      .fontSize(12)
-                      .fontColor(
-                        item.authorId > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary
-                      )
-                      .onClick(() => {
-                        if (item.authorId > 0) {
-                          this.openUserProfile(item.authorId, item.authorName);
-                        }
-                      })
-                  }
+              HotThreadCard({
+                item: item,
+                rank: index + 1,
+                onOpenThread: (tid: number, title: string) => {
+                  this.openThread(tid, title);
+                },
+                onOpenAuthor: (uid: number, name: string) => {
+                  this.openUserProfile(uid, name);
                 }
-                .layoutWeight(1)
-                .alignItems(HorizontalAlign.Start)
-              }
-              .width('100%')
-              .padding(14)
-              .backgroundColor(getTheme(this.isDark).cardBg)
-              .borderRadius(12)
-              .alignItems(VerticalAlign.Top)
-              .onClick(() => {
-                this.openThread(item.tid, item.title);
               })
             }
           }, (item: HotThread, index: number) => `${this.isDark ? 'd' : 'l'}_hot_${item.tid}_${index}`)
@@ -883,14 +1002,8 @@ struct Index {
 
     if (this.loading) {
       Column() {
-        LoadingProgress()
-          .width(40)
-          .height(40)
-          .color(getTheme(this.isDark).accent)
-        Text('正在加载常用版块...')
-          .fontSize(13)
-          .fontColor(getTheme(this.isDark).textSecondary)
-          .margin({ top: 8 })
+        LoadingProgress().width(40).height(40).color(getTheme(this.isDark).accent)
+        Text('正在加载常用版块...').fontSize(13).fontColor(getTheme(this.isDark).textSecondary).margin({ top: 8 })
       }
       .layoutWeight(1)
       .justifyContent(FlexAlign.Center)
@@ -898,7 +1011,7 @@ struct Index {
       Column() {
         StateView({
           title: '还没有常用版块',
-          message: '在“版块”页面点击右上角“排序”，可以把常逛的版块置顶到这里。',
+          message: '在“版块”页面点击右上角“排序”，或在版块内点击“置顶常用”，可以把常逛的版块固定到这里。',
           actionText: '去挑选置顶版块',
           onAction: () => {
             this.switchTab(0);
@@ -909,42 +1022,49 @@ struct Index {
       .layoutWeight(1)
       .justifyContent(FlexAlign.Center)
     } else {
-      List({ space: 12 }) {
-        ForEach(this.pinnedForums, (forum: Forum, index: number) => {
-          ListItem() {
-            ForumCard({
-              name: forum.name,
-              info: forum.info,
-              todayPostNum: forum.todayPostNum,
-              avatarUrl: forum.avatarUrl,
-              isPinned: true,
-              editMode: this.forumEditMode,
-              canMoveUp: index > 0,
-              canMoveDown: index < this.pinnedForums.length - 1,
-              onOpen: () => {
-                this.openForum(forum);
-              },
-              onTogglePin: () => {
-                this.handleTogglePin(forum.fid);
-              },
-              onMoveTop: () => {
-                this.handleMoveForum(forum.fid, -2, true);
-              },
-              onMoveUp: () => {
-                this.handleMoveForum(forum.fid, -1, true);
-              },
-              onMoveDown: () => {
-                this.handleMoveForum(forum.fid, 1, true);
-              }
-            })
-          }
-        }, (forum: Forum, index: number) =>
-          `${this.isDark ? 'd' : 'l'}_pin_${this.forumEditMode ? 'e' : 'n'}_${this.orderRevision}_${index}_${forum.fid}`
-        )
+      Refresh({ refreshing: $$this.pinnedRefreshing }) {
+        List({ space: 12, scroller: this.pinnedScroller }) {
+          ForEach(this.pinnedForums, (forum: Forum, index: number) => {
+            ListItem() {
+              ForumCard({
+                name: forum.name,
+                info: forum.info,
+                todayPostNum: forum.todayPostNum,
+                avatarUrl: forum.avatarUrl,
+                isPinned: true,
+                editMode: this.forumEditMode,
+                canMoveUp: index > 0,
+                canMoveDown: index < this.pinnedForums.length - 1,
+                onOpen: () => {
+                  this.openForum(forum);
+                },
+                onTogglePin: () => {
+                  this.handleTogglePin(forum.fid);
+                },
+                onMoveTop: () => {
+                  this.handleMoveForum(forum.fid, -2, true);
+                },
+                onMoveUp: () => {
+                  this.handleMoveForum(forum.fid, -1, true);
+                },
+                onMoveDown: () => {
+                  this.handleMoveForum(forum.fid, 1, true);
+                }
+              })
+            }
+          }, (forum: Forum, index: number) =>
+            `${this.isDark ? 'd' : 'l'}_pin_${this.forumEditMode ? 'e' : 'n'}_${this.orderRevision}_${index}_${forum.fid}`
+          )
+        }
+        .width('100%')
+        .height('100%')
+        .padding({ left: 16, right: 16, bottom: 12 })
+        .scrollBar(BarState.Auto)
       }
       .layoutWeight(1)
-      .padding({ left: 16, right: 16, bottom: 12 })
-      .scrollBar(BarState.Auto)
+      .onRefreshing(() => {
+        this.loadForums(true);
+      })
     }
   }
 
@@ -978,137 +1098,162 @@ struct Index {
 
   @Builder
   private renderMineTab() {
-    Scroll() {
-      Column({ space: 12 }) {
-        if (this.loggedIn) {
-          Row({ space: 12 }) {
-            if (this.currentUser !== null && this.currentUser.avatar.length > 0 && !this.avatarFailed) {
-              Image(this.currentUser.avatar)
-                .width(52)
-                .height(52)
-                .borderRadius(26)
-                .objectFit(ImageFit.Cover)
-                .onError(() => {
-                  this.avatarFailed = true;
-                })
-            } else {
-              Text(safeAvatarInitial(this.currentUser !== null ? this.currentUser.name : '我'))
-                .width(52)
-                .height(52)
-                .borderRadius(26)
-                .backgroundColor(getTheme(this.isDark).accentBg)
-                .fontColor(getTheme(this.isDark).accent)
-                .fontSize(22)
-                .fontWeight(FontWeight.Medium)
-                .textAlign(TextAlign.Center)
-            }
+    Refresh({ refreshing: $$this.mineRefreshing }) {
+      Scroll(this.mineScroller) {
+        Column({ space: 12 }) {
+          if (this.loggedIn) {
+            Row({ space: 12 }) {
+              if (this.currentUser !== null && this.currentUser.avatar.length > 0 && !this.avatarFailed) {
+                Image(this.currentUser.avatar)
+                  .width(52)
+                  .height(52)
+                  .borderRadius(26)
+                  .objectFit(ImageFit.Cover)
+                  .onError(() => {
+                    this.avatarFailed = true;
+                  })
+              } else {
+                Text(safeAvatarInitial(this.currentUser !== null ? this.currentUser.name : '我'))
+                  .width(52)
+                  .height(52)
+                  .borderRadius(26)
+                  .backgroundColor(getTheme(this.isDark).accentBg)
+                  .fontColor(getTheme(this.isDark).accent)
+                  .fontSize(22)
+                  .fontWeight(FontWeight.Medium)
+                  .textAlign(TextAlign.Center)
+              }
 
-            Column({ space: 4 }) {
-              Text(
-                this.currentUser !== null && this.currentUser.name.length > 0
-                  ? this.currentUser.name
-                  : '已登录用户'
-              )
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(getTheme(this.isDark).textPrimary)
-              Text(
-                this.currentUser !== null && this.currentUser.uid > 0
-                  ? `UID ${this.currentUser.uid} · 点击查看个人资料与主题`
-                  : '点击查看个人资料与主题'
-              )
+              Column({ space: 4 }) {
+                Text(
+                  this.currentUser !== null && this.currentUser.name.length > 0
+                    ? this.currentUser.name
+                    : '已登录用户'
+                )
+                  .fontSize(16)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(getTheme(this.isDark).textPrimary)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(
+                  this.currentUser !== null && this.currentUser.uid > 0
+                    ? `UID ${this.currentUser.uid} · 点击查看个人资料与主题`
+                    : '点击查看个人资料与主题'
+                )
+                  .fontSize(12)
+                  .fontColor(getTheme(this.isDark).textSecondary)
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              Text('资料 >')
                 .fontSize(12)
-                .fontColor(getTheme(this.isDark).textSecondary)
+                .fontColor(getTheme(this.isDark).accent)
             }
-            .layoutWeight(1)
-            .alignItems(HorizontalAlign.Start)
-
-            Text('资料 >')
-              .fontSize(12)
-              .fontColor(getTheme(this.isDark).accent)
-          }
-          .width('100%')
-          .padding(14)
-          .backgroundColor(getTheme(this.isDark).cardBg)
-          .borderRadius(12)
-          .onClick(() => {
-            const uid = this.currentUser !== null ? this.currentUser.uid : 0;
-            const name = this.currentUser !== null ? this.currentUser.name : '';
-            this.openUserProfile(uid, name);
-          })
-
-          this.renderPunchOrBannerCard()
-
-          this.renderMineEntryRow(
-            '消息通知与私信',
-            this.noticeEntrySubtitle(),
-            () => {
-              this.openNotifications();
-            }
-          )
-
-          this.renderMineEntryRow(
-            '我的云端收藏夹',
-            '管理云端收藏分组、查看已收藏帖子与楼层',
-            () => {
-              this.openFavorites();
-            }
-          )
-
-          this.renderMineEntryRow(
-            '个人主页与帖子',
-            '查看等级、积分统计、发表主题、回复帖子、精华与收藏夹',
-            () => {
+            .width('100%')
+            .padding(14)
+            .backgroundColor(getTheme(this.isDark).cardBg)
+            .borderRadius(12)
+            .onClick(() => {
               const uid = this.currentUser !== null ? this.currentUser.uid : 0;
               const name = this.currentUser !== null ? this.currentUser.name : '';
               this.openUserProfile(uid, name);
+            })
+
+            this.renderPunchOrBannerCard()
+
+            this.renderMineEntryRow(
+              '消息通知与私信',
+              this.noticeEntrySubtitle(),
+              () => {
+                this.openNotifications();
+              }
+            )
+
+            this.renderMineEntryRow(
+              '我的云端收藏夹',
+              '管理云端收藏分组、查看已收藏帖子与楼层',
+              () => {
+                this.openFavorites();
+              }
+            )
+
+            this.renderMineEntryRow(
+              '个人主页与关系',
+              '查看等级、积分统计、发表主题、回复、关注/粉丝与关注版块',
+              () => {
+                const uid = this.currentUser !== null ? this.currentUser.uid : 0;
+                const name = this.currentUser !== null ? this.currentUser.name : '';
+                this.openUserProfile(uid, name);
+              }
+            )
+
+            this.renderMineEntryRow(
+              '账号与安全',
+              '修改性别、密码，以及手机与邮箱换绑验证',
+              () => {
+                this.openAccountSecurity();
+              }
+            )
+          } else {
+            Column({ space: 10 }) {
+              Text('尚未登录龙空账号')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(getTheme(this.isDark).textPrimary)
+              Text('登录后可使用每日签到、今日热帖、搜索、云端收藏夹、私信与个人主页。')
+                .fontSize(12)
+                .fontColor(getTheme(this.isDark).textSecondary)
+                .lineHeight(18)
+              Button('立即登录')
+                .height(36)
+                .width('100%')
+                .backgroundColor(getTheme(this.isDark).accentSolid)
+                .fontColor(Color.White)
+                .onClick(() => {
+                  this.openLogin();
+                })
+            }
+            .width('100%')
+            .padding(16)
+            .backgroundColor(getTheme(this.isDark).cardBg)
+            .borderRadius(12)
+            .alignItems(HorizontalAlign.Start)
+          }
+
+          this.renderMineEntryRow(
+            '书评 · 书单 · 书库',
+            '浏览龙空精选书评、书单广场与网文书库，支持评分与写书评',
+            () => {
+              this.openBookHub();
             }
           )
-        } else {
-          Column({ space: 10 }) {
-            Text('尚未登录龙空账号')
-              .fontSize(16)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(getTheme(this.isDark).textPrimary)
-            Text('登录后可使用每日签到、今日热帖、搜索、云端收藏夹、私信与个人主页。')
-              .fontSize(12)
-              .fontColor(getTheme(this.isDark).textSecondary)
-              .lineHeight(18)
-            Button('立即登录')
-              .height(36)
-              .width('100%')
-              .backgroundColor(getTheme(this.isDark).accentSolid)
-              .fontColor(Color.White)
-              .onClick(() => {
-                this.openLogin();
-              })
-          }
-          .width('100%')
-          .padding(16)
-          .backgroundColor(getTheme(this.isDark).cardBg)
-          .borderRadius(12)
-          .alignItems(HorizontalAlign.Start)
+
+          this.renderMineEntryRow(
+            '综合搜索',
+            '检索龙空帖子、版块、用户与书籍',
+            () => {
+              this.openSearch();
+            }
+          )
+
+          this.renderMineEntryRow(
+            '显示与设置',
+            '切换深浅主题、正文字号、屏蔽与黑名单、缓存与账号安全',
+            () => {
+              this.openSettings();
+            }
+          )
         }
-
-        this.renderMineEntryRow(
-          '综合搜索',
-          '检索龙空帖子、版块与用户',
-          () => {
-            this.openSearch();
-          }
-        )
-
-        this.renderMineEntryRow(
-          '显示与设置',
-          '切换深色/浅色主题、正文字号与登录态管理',
-          () => {
-            this.openSettings();
-          }
-        )
+        .padding({ left: 16, right: 16, bottom: 16 })
       }
-      .padding({ left: 16, right: 16, bottom: 16 })
+      .width('100%')
+      .height('100%')
     }
     .layoutWeight(1)
+    .onRefreshing(() => {
+      this.refreshAll(true);
+    })
   }
 
   @Builder
@@ -1148,12 +1293,14 @@ struct Index {
   build() {
     Navigation(AppNavigator.getInstance().getStack()) {
       Column() {
-        Row({ space: 8 }) {
+        Row({ space: 6 }) {
           Text(this.topTitle())
-            .fontSize(20)
+            .fontSize(19)
             .fontWeight(FontWeight.Bold)
             .fontColor(getTheme(this.isDark).textPrimary)
-          Blank()
+            .layoutWeight(1)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
           if (this.loggedIn && this.activeTab !== 3) {
             Button(
               getVisibleUnreadTotal(this.noticeCount) > 0
@@ -1162,6 +1309,7 @@ struct Index {
             )
               .fontSize(12)
               .height(32)
+              .padding({ left: 10, right: 10 })
               .backgroundColor(
                 getVisibleUnreadTotal(this.noticeCount) > 0
                   ? getTheme(this.isDark).badgeBg
@@ -1180,6 +1328,7 @@ struct Index {
             Button('搜索')
               .fontSize(12)
               .height(32)
+              .padding({ left: 10, right: 10 })
               .backgroundColor(getTheme(this.isDark).surfaceMuted)
               .fontColor(getTheme(this.isDark).textPrimary)
               .onClick(() => {
@@ -1190,6 +1339,7 @@ struct Index {
             Button(this.forumEditMode ? '完成' : '排序')
               .fontSize(12)
               .height(32)
+              .padding({ left: 10, right: 10 })
               .backgroundColor(
                 this.forumEditMode ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).accentBg
               )
@@ -1202,16 +1352,18 @@ struct Index {
             Button('刷新')
               .fontSize(12)
               .height(32)
+              .padding({ left: 10, right: 10 })
               .backgroundColor(getTheme(this.isDark).accentBg)
               .fontColor(getTheme(this.isDark).accent)
               .onClick(() => {
-                this.refreshAll();
+                this.refreshAll(false);
               })
           }
           if (this.activeTab === 3) {
             Button(this.loggedIn ? '设置' : '登录')
               .fontSize(12)
               .height(32)
+              .padding({ left: 12, right: 12 })
               .backgroundColor(getTheme(this.isDark).accentSolid)
               .fontColor(Color.White)
               .onClick(() => {
@@ -1263,9 +1415,6 @@ struct Index {
         .scrollable(!this.forumEditMode)
         .animationDuration(220)
         .layoutWeight(1)
-        .onAnimationStart((_index: number, targetIndex: number) => {
-          this.applyTabChange(targetIndex);
-        })
         .onChange((index: number) => {
           this.applyTabChange(index);
         })

@@ -1,39 +1,46 @@
 # 龙空 HarmonyOS 客户端
 
-龙的天空论坛（`https://www.lkong.com/`）的 **HarmonyOS NEXT 原生第三方客户端**，基于 **ArkTS / Stage 模型 / API 26** 开发并全程通过官方 GraphQL API 交互，以 **GPL-3.0** 协议开源。项目全量代码均由 AI 协作生成（零手写代码）。
+龙的天空论坛（`https://www.lkong.com/`）的 **HarmonyOS NEXT 原生第三方客户端**，基于 **ArkTS / Stage 模型 / API 26** 开发（支持手机与平板），全程通过官方 GraphQL API 交互，以 **GPL-3.0** 协议开源。项目全量代码均由 AI 协作生成（零手写代码）。
 
 ---
 
 ## 1. 功能特性
 
 ### 首页与导航交互
-- **底部 4 Tab 原生左右滑动**：支持「版块 / 热帖 / 常用 / 我的」手势滑动切换与点击联动，排序编辑模式下自动锁定横向滑动防止误触。
+- **底部 4 Tab 原生左右滑动**：支持「版块 / 热帖 / 常用 / 我的」手势滑动切换、双击当前 Tab 快速回顶、返回键优先回到首页「版块」Tab；排序编辑模式下自动锁定横向滑动防止误触。
 - **版块管理**：未登录即可浏览版块导航，支持常用版块置顶、置首、上移、下移与恢复默认顺序（本地 `Preferences` 持久化）。
-- **全站热帖与消息角标**：支持查看全站今日热门帖子排行；顶部与「我的」Tab 实时汇总未读通知与私信数量角标。
+- **全站热帖与消息角标**：支持查看全站今日热门帖子排行（自动应用黑名单与关键词屏蔽）；顶部与「我的」Tab 实时汇总未读通知与私信数量角标。
+- **外部深链直达**：声明 `https://www.lkong.com`、`m.lkong.com`、`lkong.com` App Linking / Deep Linking，外部点击龙空帖子、版块、用户、书籍、书单或书评链接可直接唤起应用内页面。
 
 ### 版块浏览与帖子阅读
-- **版块多分类滑动切换**：版块页内置「全部 / 热门（今日热门）/ 最新 / 精华」4 个 Tab，支持点选与左右滑动切换、下拉刷新、分页浏览与发新帖。
-- **原生图文混排**：支持 Slate / TipTap JSON 与旧帖 HTML 中的标题、加粗/斜体/下划线/删除线、代码块、引用块、分割线、列表、龙空动态表情与自适应图片。
-- **帖子详情增强**：支持引用楼层折叠/展开、楼层龙币评分展示与评分提交、`pid` 楼层精准定位高亮、只看作者、快速跳页、快捷回顶，以及识别 `lkong.com` 站内链接直接应用内打开。
-- **多图看图与免权限保存**：全屏多图看图器支持 `Swiper` 左右切换、双指捏合缩放、双击放大/复位与单指拖移，通过系统安全控件 `SaveButton` 免存储写权限保存原图与 GIF 至系统相册。
+- **版块多分类滑动切换**：版块页展示版块头部简介、官方云端「关注版块」与本机「置顶常用」开关、可折叠置顶帖区，以及「全部 / 热门（今日热门）/ 最新 / 精华」4 个 Tab 左右滑动切换、`LazyForEach` 虚拟列表、跳页弹窗与发新帖。
+- **原生图文混排**：支持 Slate / TipTap JSON 与旧帖 HTML 中的标题、加粗/斜体/下划线/删除线、代码块、引用块、分割线、列表、视频卡片、投票卡片、龙空动态表情与自适应图片；楼层正文支持原生文本选中复制。
+- **帖子详情增强**：支持引用楼层折叠/展开与点击直达原楼层、官方投票查看与单选/多选投票提交、楼层龙币评分展示与提交、`pid` 楼层精准定位高亮、倒序看帖、只看作者/只看指定楼层作者、快速跳页与跳楼层号、上次阅读进度自动续读、复制楼层正文/直链、官方举报与一键拉黑作者，以及识别 `lkong.com` 站内链接直接应用内打开。
+- **多图看图与免权限保存**：全屏多图看图器支持 `Swiper` 左右切换、双指捏合缩放、双击放大/复位与单指拖移，自动切换深色状态栏图标，并通过系统安全控件 `SaveButton` 免存储写权限按魔数准确保存原图（JPG/PNG/GIF/WebP）至系统相册。
 
 ### 发帖、回帖与编辑
-- **统一编辑页**：支持发新帖（标题限 26 字）、回复主题、引用楼层回复与编辑本人楼层，提供实时排版预览与仅本机自动暂存草稿。
-- **官方表情与相册传图**：内置 154 个龙空官方动态表情（悠嘻猴、悠嘻猴2、洋葱头、洋葱头2），通过系统安全选图器 `PhotoViewPicker` 选图并压缩上传至官方图床（GIF 原图直传）。
+- **统一编辑页**：支持发新帖（标题限 26 字，编辑超长历史标题自动保留原长）、回复主题、引用楼层回复与编辑本人楼层（检测非纯文本块时给出无损编辑警告），提供实时排版预览、离开未保存确认以及按 UID 隔离的仅本机自动暂存草稿（最多 30 条 / 30 天自动清理）。
+- **官方表情、`@提及` 与相册传图**：内置 154 个龙空官方动态表情（悠嘻猴、悠嘻猴2、洋葱头、洋葱头2）与 `@提及` 用户联想（光标处精准插入）；通过系统安全选图器 `PhotoViewPicker` 选图并按需压缩上传至官方图床（GIF 原图直传），支持附件预览与调序。
+
+### 书评广场 · 书单广场 · 龙空书库
+- **书评广场**：支持「推荐 / 最新」书评浏览与游标翻页，支持书评详情楼层阅读、点赞/踩与回复联动。
+- **书单广场**：支持「综合 / 最多收藏 / 最新 / 我收藏的书单」浏览，书单详情支持云端收藏/取消收藏与书籍直达。
+- **龙空书库与书籍详情**：支持动态分类、排序、连载状态与字数多维筛选；书籍详情页支持 1～5 星官方打分、写书评与查看最新/热门书评。
 
 ### 每日自动签到
 - 支持首页一键手动签到与连续/累计/最高签到天数展示。
 - **每日自动签到（默认开启）**：已登录状态下启动应用或跨天切回前台时自动检测并完成当日签到，可在「设置」页随时开启或关闭。
 
-### 个人主页、云端收藏夹、搜索与私信
-- **个人主页**：支持查看本人与任意坛友资料，内置「主题 / 帖子（默认展开完整图文详情与看图）/ 精华 / 收藏夹」4 个 Tab 左右滑动切换、顶部统计数字快捷跳转、关注/取关与发私信；列表卡片点击可直达原帖高亮楼层。
-- **纯云端收藏夹**：直连龙空云端收藏分组接口，支持分组增改删、帖子主楼与单楼层弹窗收藏/移出、以及分组明细分页浏览。
-- **综合搜索**：支持帖子（相关度/热度/最新排序、关键词高亮与游标翻页）、版块与用户搜索，保存最近搜索历史。
-- **消息通知与私信**：站内通知（回复/版务/系统公告）、`@我`、我的评分、新增粉丝（快捷回关）与私信会话 5 个 Tab 左右滑动切换；独立私信聊天页支持收发文本/图片私信与删除消息。
+### 个人主页、社交关系、收藏夹、搜索与私信
+- **个人主页与社交关系**：支持查看本人与任意坛友资料、积分/等级徽章、复制 UID、关注/取关、拉黑/移出黑名单、举报与发私信；点击顶部「关注 / 粉丝 / TA 的版块」可进入 `UserRelationPage` 分页管理；内置「主题 / 帖子（默认折叠可一键全部展开图文详情）/ 精华 / 收藏夹」4 个 Tab 左右滑动切换并直达原帖高亮楼层。
+- **纯云端收藏夹**：直连龙空云端收藏分组接口，支持分组增改删、帖子主楼与单楼层弹窗收藏/移出、分组明细分页浏览及删空末页自动回退。
+- **综合搜索**：支持帖子（相关度/热度/最新排序、关键词高亮与游标翻页）、版块（支持列表内快捷关注）、用户（支持列表内快捷关注）与书籍 4 个 Tab，支持单条删除最近搜索历史并应用黑名单过滤。
+- **消息通知与私信**：站内通知（回复/版务/系统公告弹窗详情）、`@我`、我的评分、新增粉丝（快捷回关）与私信会话 5 个 Tab 左右滑动切换并触底自动加载更多；独立私信聊天页支持 `LazyForEach` 历史锚点无抖动加载、多行输入与官方表情、收发文本/图片私信、15s 可见态自动轮询与删除消息。
 
-### 个性化与登录
-- **显示设置**：支持浅色 / 深色 / 跟随系统外观模式与 4 档正文字号（小 / 标准 / 大 / 特大）实时切换。
-- **账号登录**：支持账号密码登录与 `twoWay` 二次动态验证码登录。
+### 账号安全、屏蔽管理与个性化
+- **登录与账号安全**：支持账号密码登录、`twoWay` 二次动态验证码登录与「Cookie 导入登录」；独立「账号安全与资料」页支持查看邮箱/手机绑定状态、修改性别以及通过两步验证码修改密码、换绑邮箱与换绑手机号。
+- **屏蔽与本地数据管理**：设置页支持管理官方云端黑名单与本机关键词屏蔽列表，并支持查看/清理沙箱缓存、草稿、搜索历史、阅读进度与重置版块排序。
+- **显示设置**：支持浅色 / 深色 / 跟随系统外观模式（同步切换系统状态栏/导航条图标颜色）与 4 档正文字号（小 / 标准 / 大 / 特大）实时切换。
 
 ---
 
@@ -67,10 +74,7 @@
 ```powershell
 cd lkong-harmony
 
-# 1. 构建应用（方式 A：DevEco 命令行）
-devecocli build --product default --build-mode debug
-
-# 1. 构建应用（方式 B：低占用限 4 核构建，避免编译期间卡顿桌面）
+# 1. 低占用限 4 核构建（推荐，支持自动探测 DevEco Studio 或设置 DEVECO_STUDIO_HOME）
 python scripts/build_low_cpu.py --mode debug --cores 4
 
 # 2. 确认真机已被 hdc 识别
@@ -84,7 +88,7 @@ hdc install -r entry/build/default/outputs/default/entry-default-signed.hap
 
 ### 方式二：免开发者模式（AGC 内部测试通道）
 
-如不便在手机开启开发者模式，也可自行完成应用签名并构建 Release APP 包，通过华为 AppGallery Connect 内部测试（AppTest）通道安装到真机。
+如不便在手机开启开发者模式，也可自行配置 `sign/` 签名材料后运行 `python scripts/rebuild_and_sign.py --cores 4` 构建并签名 Release APP 包，通过华为 AppGallery Connect 内部测试（AppTest）通道安装到真机。
 
 ---
 
@@ -93,31 +97,39 @@ hdc install -r entry/build/default/outputs/default/entry-default-signed.hap
 ```text
 lkong-harmony/
 ├─ AppScope/
-│  ├─ app.json5                       # 应用包名与版本信息（当前 1.5.0 / 1005000）
+│  ├─ app.json5                       # 应用包名与版本信息（当前 1.6.0 / 1006000）
 │  └─ resources/base/element/string.json
 ├─ entry/src/main/
-│  ├─ module.json5                    # 权限声明（仅 ohos.permission.INTERNET）
+│  ├─ module.json5                    # 权限（仅 INTERNET）、phone+tablet 与 lkong.com 深链声明
+│  ├─ resources/base/profile/backup_config.json  # 禁用云备份保护本地登录凭据
 │  └─ ets/
-│     ├─ entryability/EntryAbility.ets
+│     ├─ entryability/EntryAbility.ets           # 生命周期、深链入口、窗口状态栏与键盘避让
+│     ├─ entrybackupability/EntryBackupAbility.ets
 │     ├─ pages/
-│     │  ├─ Index.ets                 # Navigation 根容器 + 首页 4 Tab 左右滑动 + 自动签到
-│     │  ├─ ForumPage.ets             # 版块页（全部/热门/最新/精华左右滑动、分页、发帖）
-│     │  ├─ ThreadPage.ets            # 帖子详情、楼层定位、引用、评分、编辑、收藏、跳页
-│     │  ├─ ComposePage.ets           # 发帖/回帖/引用回复/楼层编辑、表情与图床上传
-│     │  ├─ NotificationsPage.ets     # 站内消息中心（5 Tab 左右滑动）
-│     │  ├─ MessageChatPage.ets       # 私信聊天页
-│     │  ├─ SearchPage.ets            # 综合搜索（帖子/版块/用户）
+│     │  ├─ Index.ets                 # Navigation 根容器 + 首页 4 Tab 左右滑动 + 自动签到 + 深链分发
+│     │  ├─ ForumPage.ets             # 版块页（头部关注/置顶、置顶帖、4 Tab 虚拟列表与跳页）
+│     │  ├─ ThreadPage.ets            # 帖子详情（虚拟列表、投票、评分、引用跳楼、倒序、续读、举报拉黑）
+│     │  ├─ ComposePage.ets           # 发帖/回帖/引用/无损编辑提醒、表情、@提及、图床与 UID 草稿
+│     │  ├─ NotificationsPage.ets     # 站内消息中心（5 Tab 左右滑动与系统公告详情）
+│     │  ├─ MessageChatPage.ets       # 私信聊天页（虚拟列表、表情/图片、15s 轮询）
+│     │  ├─ SearchPage.ets            # 综合搜索（帖子/版块/用户/书籍 4 Tab）
 │     │  ├─ FavoritesPage.ets         # 云端收藏夹分组管理
 │     │  ├─ FavoriteDetailPage.ets    # 云端收藏夹明细
-│     │  ├─ UserProfilePage.ets       # 个人主页（主题/帖子/精华/收藏夹左右滑动与详情展开）
-│     │  ├─ LoginPage.ets             # 账号密码与二次验证登录
-│     │  └─ SettingsPage.ets          # 外观/字号设置、自动签到开关与登录态管理
-│     ├─ components/                  # 通用 UI 组件（PostCard / ImageViewerOverlay / EmotionPicker 等）
+│     │  ├─ UserProfilePage.ets       # 个人主页（主题/帖子/精华/收藏夹、拉黑/举报与关系直达）
+│     │  ├─ UserRelationPage.ets      # 关注 / 粉丝 / 关注版块分页管理
+│     │  ├─ BookHubPage.ets           # 书评广场 / 书单广场 / 龙空书库 3 Tab
+│     │  ├─ BookDetailPage.ets        # 书籍详情、1-5 星评分与书评发布/浏览
+│     │  ├─ BookListDetailPage.ets    # 书单详情与云端收藏
+│     │  ├─ BookReviewDetailPage.ets  # 书评详情楼层与回复
+│     │  ├─ AccountSecurityPage.ets   # 账号绑定信息、性别修改、改密码与换绑邮箱/手机
+│     │  ├─ LoginPage.ets             # 账号密码、二次验证与 Cookie 导入登录
+│     │  └─ SettingsPage.ets          # 外观/字号、自动签到、黑名单/关键词屏蔽、缓存清理与账号安全入口
+│     ├─ components/                  # 14 个复用组件（PostCard / PollCard / PaginationBar / ImageViewerOverlay / LinkActionDialog / BasicDataSource 等）
 │     ├─ model/Models.ets             # 领域模型与错误类型
-│     ├─ network/                     # GraphQL 请求、响应解析与 800ms 串行节流客户端
-│     ├─ store/                       # Cookie、外观字号、草稿、版块排序与自动签到偏好存储
-│     └─ utils/                       # 路由、图文混排解析、表情序列化、内链识别与图片工具
-└─ scripts/                           # 低占用限核构建与 Release 签名脚本
+│     ├─ network/                     # HttpClient / GraphqlClient / GraphqlQueries / GraphqlParser / JsonUtils / LkongApi
+│     ├─ store/                       # CookieStore(AssetStore) / DisplayPrefs / DraftPrefs / ForumOrderPrefs / PunchPrefs / ReadingHistoryPrefs / BlocklistPrefs
+│     └─ utils/                       # AppConfig / AppRouter / AvatarUtils / ContentUtils / ImageFormatUtils / ImageSaveUtils / ImageUploadUtils / LkongLinkUtils / PostComposerUtils / Theme / TimeUtils / UiUtils / WindowHelper
+└─ scripts/                           # 低占用限核构建与 Release 签名脚本（自动探测 DevEco Studio）
 ```
 
 ### 站点 API 与域名边界
@@ -128,14 +140,18 @@ GraphQL API:  https://api.lkong.com/api
 静态资源域名: https://images.lkong.com/ 、https://image.lkong.com/
 ```
 
-客户端完整对接了 `Login`、`TwoWayLogin`、`GetMe`、`GetUserPunch`、`Punch`、`ViewHotThreads`、`ViewForumHotThreads`、`ViewForumPage`、`ViewThread`、`BasePost`、`EditPost`、`Reply`、`NewThread`、`Rate`、`FollowUser`、`GetNoticeCount`、`ViewNotices`、`ViewAtMe`、`ViewRateNotice`、`ViewFansNotice`、`ViewLastUsersMessages`、`ViewUserMessages`、`SendMessage`、`SendImageMessage`、`DelMessage`、`DelUserMessage`、`SearchThreads`、`SearchForums`、`SearchUsers`、`ViewUserProfilePage`、`ViewUserThreadsPage`、`ViewUserContentsPage` 以及云端收藏夹全套 GraphQL 操作。
+客户端完整对接了：
+- **账号与认证**：`Login`、`TwoWayLogin`、`GetMe`、`GetMyAccountBindInfo`、`ChangeGender`、`SendIdentityVerifyCode`、`VerifyIdentityCode`、`ChangePassword`、`SendNewEmailCode`、`ChangeUserEmail`、`SendNewPhoneCode`、`ChangeUserPhone`
+- **版块与帖子**：`GetUserPunch`、`Punch`、`ViewHotThreads`、`ViewForum`、`ViewForumHotThreads`、`ViewForumPage`、`FollowForum`、`ViewThread`、`VotePoll`、`BasePost`、`EditPost`、`Reply`、`NewThread`、`Rate`、`CreateReportPost`、`CreateReportUser`
+- **社交、通知、私信与屏蔽**：`FollowUser`、`UserFollows`、`UserFans`、`UserForums`、`UserBlacklist`、`BlockUser`、`DelBlacklistUser`、`QuickSearchUsers`、`GetNoticeCount`、`ViewNotices`、`ViewAtMe`、`ViewRateNotice`、`ViewFansNotice`、`ViewLastUsersMessages`、`ViewUserMessages`、`SendMessage`、`SendImageMessage`、`DelMessage`、`DelUserMessage`
+- **搜索、用户主页与云端收藏夹**：`SearchThreads`、`SearchForums`、`SearchUsers`、`SearchBooks`、`ViewUserProfilePage`、`ViewUserThreadsPage`、`ViewUserContentsPage` 及云端收藏夹全套操作
+- **书评、书单与书库**：`ViewBookReviews`、`ViewBookLists`、`ViewMyFavoriteBookLists`、`ViewBooks`、`ViewBookDetail`、`ViewBookReviewList`、`RateBook`、`CreateBookReview`、`LikeBookReview`、`DislikeBookReview`、`ViewBookListDetail`、`FavoriteBookList`、`ViewBookReviewDetail`
 
 ---
 
 ## 4. 安全、权限与开源说明
 
 - **最小权限**：仅声明 `ohos.permission.INTERNET` 网络权限；相册选图与图片保存分别调用系统 `PhotoViewPicker` 与 `SaveButton` 安全控件，不申请本地存储读写权限。
-- **凭据安全**：不保存账号密码，密码仅进入登录 GraphQL 请求体；会话凭证 `EGG_SESS` 仅持久化在本地应用沙箱 `Preferences` 中，且支持在设置页一键清除；浏览与保存官方静态图片不携带登录 Cookie。
+- **凭据安全**：不保存账号密码，密码仅进入登录/验证 GraphQL 请求体；会话凭证 `EGG_SESS` 优先使用系统关键资产存储（`@kit.AssetStoreKit` / HUKS）加密保存（不支持环境自动回退至本机沙箱 `Preferences`），且已通过 `backup_config.json` 禁用云备份；支持在设置页一键登出并清空全部会话缓存；浏览与保存官方静态图片不携带登录 Cookie。
 - **合规节流**：GraphQL 与上传请求采用 Promise 链式严格串行排队并保持至少 `800ms` 最小间隔，不实现任何验证码破解、人机绕过或批量抓取。
-- **当前未覆盖范围**：暂未实现书评/书单浏览模块及账号密码/绑定信息修改页面。
 - **免责声明与开源协议**：本应用为龙的天空论坛的非官方第三方开源客户端，与官方无隶属或授权关系，仅提供源码供技术学习与交流；本项目采用 **GNU General Public License v3.0 (GPL-3.0)** 协议开源，版本变更历史见 [CHANGELOG.md](CHANGELOG.md)。

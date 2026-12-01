@@ -15,7 +15,7 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from build_low_cpu import apply_low_cpu_limits, run_hvigor_build  # noqa: E402
+from build_low_cpu import JAVA, SIGN_TOOL, run_hvigor_build  # noqa: E402
 
 ROOT = SCRIPT_DIR.parent
 SIGN_DIR = ROOT / 'sign'
@@ -25,10 +25,6 @@ PASSWORD_FILE = SIGN_DIR / 'keystore-password.txt'
 KEYSTORE = SIGN_DIR / 'lkong.p12'
 CERT = SIGN_DIR / 'lkong.cer'
 PROFILE = SIGN_DIR / 'lkongRelease.p7b'
-SIGN_TOOL = pathlib.Path(
-    r'D:/Program Files/Huawei/DevEco Studio/sdk/default/openharmony/toolchains/lib/hap-sign-tool.jar'
-)
-JAVA = pathlib.Path(r'D:/Program Files/Huawei/DevEco Studio/jbr/bin/java.exe')
 
 
 def parse_args() -> argparse.Namespace:
@@ -47,6 +43,11 @@ def parse_args() -> argparse.Namespace:
         default='low',
         help='Windows process priority class (default: low)',
     )
+    parser.add_argument(
+        '--stop-daemon',
+        action='store_true',
+        help='Stop existing Hvigor daemons before building',
+    )
     return parser.parse_args()
 
 
@@ -55,18 +56,20 @@ def main() -> None:
     required = [PASSWORD_FILE, KEYSTORE, CERT, PROFILE, SIGN_TOOL, JAVA]
     for path in required:
         if not path.exists():
-            raise SystemExit(f'Missing file: {path}')
+            raise SystemExit(
+                f'Missing file: {path}\n'
+                'Ensure signing material exists under sign/ and DEVECO_STUDIO_HOME is configured.'
+            )
 
     password = PASSWORD_FILE.read_text(encoding='utf-8').strip()
 
-    apply_low_cpu_limits(cores=args.cores, priority=args.priority)
     print('Building release APP (low-CPU mode)...')
     run_hvigor_build(
         mode='release',
         product='default',
         cores=args.cores,
         priority=args.priority,
-        stop_daemon=False,
+        stop_daemon=args.stop_daemon,
     )
 
     if not UNSIGNED_APP.exists():

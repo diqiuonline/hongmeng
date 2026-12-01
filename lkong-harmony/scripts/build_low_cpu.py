@@ -14,11 +14,45 @@ import pathlib
 import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-STUDIO_DIR = pathlib.Path(r'D:/Program Files/Huawei/DevEco Studio')
-NODE = STUDIO_DIR / 'tools' / 'node' / 'node.exe'
+
+
+def resolve_studio_dir() -> pathlib.Path:
+    """Locate DevEco Studio installation directory from environment or common install paths."""
+    candidates: list[pathlib.Path] = []
+    for env_key in ('DEVECO_STUDIO_HOME', 'DEVECO_STUDIO_DIR'):
+        env_val = os.environ.get(env_key, '').strip()
+        if env_val:
+            candidates.append(pathlib.Path(env_val))
+
+    sdk_env = os.environ.get('DEVECO_SDK_HOME', '').strip()
+    if sdk_env:
+        sdk_path = pathlib.Path(sdk_env)
+        candidates.append(sdk_path.parent)
+
+    candidates.extend([
+        pathlib.Path(r'D:/Program Files/Huawei/DevEco Studio'),
+        pathlib.Path(r'C:/Program Files/Huawei/DevEco Studio'),
+        pathlib.Path(r'E:/Program Files/Huawei/DevEco Studio'),
+        pathlib.Path('/Applications/DevEco-Studio.app/Contents'),
+        pathlib.Path.home() / 'DevEco Studio',
+    ])
+
+    for candidate in candidates:
+        hvigorw = candidate / 'tools' / 'hvigor' / 'bin' / 'hvigorw.js'
+        if hvigorw.exists():
+            return candidate
+
+    return pathlib.Path(r'D:/Program Files/Huawei/DevEco Studio')
+
+
+STUDIO_DIR = resolve_studio_dir()
+_EXE_SUFFIX = '.exe' if os.name == 'nt' else ''
+NODE = STUDIO_DIR / 'tools' / 'node' / f'node{_EXE_SUFFIX}'
 HVIGORW = STUDIO_DIR / 'tools' / 'hvigor' / 'bin' / 'hvigorw.js'
 SDK_HOME = STUDIO_DIR / 'sdk'
 JAVA_BIN = STUDIO_DIR / 'jbr' / 'bin'
+JAVA = JAVA_BIN / f'java{_EXE_SUFFIX}'
+SIGN_TOOL = SDK_HOME / 'default' / 'openharmony' / 'toolchains' / 'lib' / 'hap-sign-tool.jar'
 
 IDLE_PRIORITY_CLASS = 0x00000040
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
@@ -98,7 +132,10 @@ def run_hvigor_build(
     """Run hvigor assembleApp with --no-parallel --no-daemon under CPU and priority limits."""
     for path in (NODE, HVIGORW, SDK_HOME):
         if not path.exists():
-            raise SystemExit(f'Missing DevEco tool/SDK path: {path}')
+            raise SystemExit(
+                f'Missing DevEco tool/SDK path: {path}\n'
+                'Set DEVECO_STUDIO_HOME to your DevEco Studio installation directory.'
+            )
 
     apply_low_cpu_limits(cores=cores, priority=priority)
     env = build_hvigor_env()
