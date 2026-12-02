@@ -67,3 +67,22 @@ export function getAppVersionName(): string {
   }
   return AppConfig.APP_VERSION;
 }
+
+/**
+ * 个人资产 userCount.gems 原始值为 0.01 龙晶单位，按官网规则除以 100 保留 1 位小数。
+ */
+export function formatGems(rawGems: number): string {
+  const safe = isFinite(rawGems) && rawGems > 0 ? rawGems : 0;
+  return (safe / 100).toFixed(1);
+}
+
+/**
+ * 帖子楼层 post.longjing 为直接龙晶数值，规整浮点尾数并保留自然数字格式（如 1、3、0.5）。
+ */
+export function formatLongjingAmount(value: number): string {
+  const abs = isFinite(value) ? Math.abs(value) : 0;
+  if (Number.isInteger(abs)) {
+    return String(abs);
+  }
+  return String(Math.round(abs * 100) / 100);
+}

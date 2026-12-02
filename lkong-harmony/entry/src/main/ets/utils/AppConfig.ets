@@ -15,7 +15,7 @@ export const KEY_PENDING_EXTERNAL_URL: string = 'lkong_pending_external_url';
 
 export class AppConfig {
   static readonly APP_NAME: string = '龙空客户端';
-  static readonly APP_VERSION: string = '1.6.1';
+  static readonly APP_VERSION: string = '1.6.2';
   static readonly API_URL: string = 'https://api.lkong.com/api';
   static readonly UPLOAD_URL: string = 'https://images.lkong.com/upload';
   static readonly IMAGE_BASE_URL: string = 'https://images.lkong.com/images/';

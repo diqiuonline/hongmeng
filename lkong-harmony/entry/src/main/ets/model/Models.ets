@@ -98,6 +98,7 @@ export interface PostItem {
   isAuthor: boolean;
   quote: PostQuote | null;
   rates: PostRateItem[];
+  longjing: number;
 }
 
 export interface PollOptionResult {
@@ -344,11 +345,19 @@ export interface UserProfile {
   digests: number;
   posts: number;
   threads: number;
+  hasMoney: boolean;
   money: number;
   gems: number;
   levelName: string;
   levelColor: string;
   levelNum: number;
+}
+
+export interface UserAssets {
+  uid: number;
+  hasMoney: boolean;
+  money: number;
+  gems: number;
 }
 
 export interface UserProfilePageData {

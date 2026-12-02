@@ -8,7 +8,7 @@
 
 | 项目 | 目录 | 包名 | 版本 | 文档 |
 |---|---|---|---|---|
-| **龙空 HarmonyOS 客户端** | [`lkong-harmony/`](./lkong-harmony/) | `com.nihaoa.lkong` | `1.6.1` | [README](./lkong-harmony/README.md) · [更新日志](./lkong-harmony/CHANGELOG.md) |
+| **龙空 HarmonyOS 客户端** | [`lkong-harmony/`](./lkong-harmony/) | `com.nihaoa.lkong` | `1.6.2` | [README](./lkong-harmony/README.md) · [更新日志](./lkong-harmony/CHANGELOG.md) |
 
 ### 龙空 HarmonyOS 客户端
 龙的天空论坛非官方原生客户端（API 26 / ArkTS，支持手机与平板），基于官方 GraphQL API 实现：全站多 Tab 左右滑动与外部深链直达、版块关注/置顶与今日热门、每日自动签到、书评/书单/龙空书库、综合搜索（含书籍）、云端收藏夹、富文本/投票/动态表情/看图保存、发帖/回帖/无损编辑提醒/`@提及`/传图、龙币评分、举报与云端黑名单 + 关键词屏蔽、关注/粉丝列表、站内私信及账号安全与绑定管理。详细说明见 [lkong-harmony/README.md](./lkong-harmony/README.md) 与 [更新日志](./lkong-harmony/CHANGELOG.md)。

@@ -6,6 +6,24 @@
 
 ## 版本变更记录
 
+### [1.6.2] - 2026-12-02
+
+#### 修复（Fixed）
+- **个人主页「龙币 / 龙晶」换算与隐私展示（`UserProfilePage.ets` / `GraphqlParser.ets` / `UiUtils.ets`）**：
+  - 修复 `userCount.gems` 未按官网规则换算的问题：官方接口返回 `gems` 为 `0.01` 龙晶单位（如 `700` 对应 `7.0` 龙晶），统一通过 `formatGems()` 按 `÷ 100` 保留 1 位小数展示。
+  - 修复查看他人主页时把服务端因隐私返回的 `money: null` 误解析为 `0` 的问题：在 `JsonUtils.ets` 新增 `hasNumericField()` 区分 `null` 与 `0`，本人主页（`hasMoney === true`，并保留 `myPhone.money` 静默兜底）显示「龙币 / 龙晶」，他人主页（`hasMoney === false`）与官网保持一致仅显示「龙晶」。
+
+#### 新增（Added）
+- **首页「我的」Tab 资产展示（`Index.ets` / `LkongApi.ets`）**：
+  - 新增 `GET_USER_ASSETS_QUERY`（`GetUserAssets`）及 `LkongApi.getMyAssets()`，在不改动未登录白名单查询 `GetMe` 的前提下，在「我的」Tab 顶部个人卡片展示当前登录用户的「龙币」与「龙晶」徽章，并在启动、切换账号、返回首页、下拉刷新、切换至「我的」Tab 及每日签到成功后同步更新，登出时即时清空。
+- **帖子与书评楼层龙晶奖励展示（`PostCard.ets` / `ThreadPage.ets` / `BookReviewDetailPage.ets`）**：
+  - 在 `POST_LIST_FRAGMENT` 补齐 `longjing` 字段并在楼层正文下方、评分块上方新增「本帖获得 龙晶 ×N / 本帖扣除 龙晶 ×N」提示条（官方 `post.longjing` 为直接龙晶单位），同时更新 `LazyForEach` / `ForEach` 渲染缓存键。
+
+#### 变更（Changed）
+- 升级 `AppScope/app.json5` 至 `1.6.2`（`versionCode: 1006002`），同步更新 `AppConfig.APP_VERSION` 为 `'1.6.2'`、`lkong-harmony/README.md`、`lkong-harmony/CHANGELOG.md` 与仓库根 `README.md`。
+
+---
+
 ### [1.6.1] - 2026-12-01
 
 #### 修复（Fixed）
@@ -242,6 +260,7 @@
 | **v1.5.0** | 2026-11-28 | 已实装 | 多 Tab 左右滑动切换、版块「热帖」今日热门 Tab、每日自动签到、个人主页「帖子」与「精华」详情展开及楼层直达 |
 | **v1.6.0** | 2026-11-30 | 已实装 | AssetStore 加密凭据、全站 P0/P1 稳定性与虚拟列表重构、投票/举报/云端黑名单/版块关注/关注粉丝页、书评/书单/书库全套模块、账号安全与绑定管理、平板与深链适配 |
 | **v1.6.1** | 2026-12-01 | 已实装（已发布签名） | 修复楼层投票 `permission` 误判导致无法投票问题；修复账号安全页邮箱字母数字验证码无法输入字母问题 |
+| **v1.6.2** | 2026-12-02 | 已实装（已发布签名） | 修复个人主页龙晶 `÷ 100` 换算与他人主页隐藏私密龙币；补充首页「我的」Tab 资产徽章与帖子/书评楼层 `post.longjing` 龙晶奖惩展示 |
 
 ---
 

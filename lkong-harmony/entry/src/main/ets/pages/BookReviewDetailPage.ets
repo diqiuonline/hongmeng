@@ -400,6 +400,7 @@ export struct BookReviewDetailPage {
                       quoteAuthorName: post.quote !== null ? post.quote.authorName : '',
                       quoteContentHtml: post.quote !== null ? post.quote.contentHtml : '',
                       rates: post.rates,
+                      longjing: post.longjing,
                       isHighlighted: this.highlightPid.length > 0 && post.pid === this.highlightPid,
                       canReply: this.detail !== null && !this.detail.isLocked,
                       canEdit: false,
@@ -419,7 +420,7 @@ export struct BookReviewDetailPage {
                       }
                     })
                   }
-                }, (post: PostItem, index: number) => `${this.isDark ? 'd' : 'l'}_brp_${this.page}_${post.pid}_${index}`)
+                }, (post: PostItem, index: number) => `${this.isDark ? 'd' : 'l'}_brp_${this.page}_${post.pid}_${index}_${post.longjing}`)
               }
               .width('100%')
               .height('100%')

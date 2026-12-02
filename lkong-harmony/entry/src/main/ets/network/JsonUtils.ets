@@ -74,6 +74,24 @@ export function pickNumber(record: Record<string, Object>, keys: string[]): numb
   return 0;
 }
 
+export function hasNumericField(record: Record<string, Object>, key: string): boolean {
+  const value = record[key];
+  if (value === undefined || value === null) {
+    return false;
+  }
+  if (typeof value === 'number') {
+    return isFinite(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) {
+      return false;
+    }
+    return isFinite(Number(trimmed));
+  }
+  return false;
+}
+
 export function pickBoolean(record: Record<string, Object>, keys: string[]): boolean {
   for (const key of keys) {
     const value = record[key];

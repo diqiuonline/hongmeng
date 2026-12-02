@@ -799,7 +799,8 @@ export struct ThreadPage {
             contentHtml: post.contentHtml,
             isAuthor: post.isAuthor,
             quote: post.quote,
-            rates: nextRates
+            rates: nextRates,
+            longjing: post.longjing
           });
         } else {
           nextPosts.push(post);
@@ -1423,6 +1424,7 @@ export struct ThreadPage {
                         quoteAuthorName: post.quote !== null ? post.quote.authorName : '',
                         quoteContentHtml: post.quote !== null ? post.quote.contentHtml : '',
                         rates: post.rates,
+                        longjing: post.longjing,
                         initialRatesExpanded: this.justRatedPid.length > 0 && this.justRatedPid === post.pid,
                         polls: this.polls,
                         votingPollId: this.votingPollId,
@@ -1479,7 +1481,7 @@ export struct ThreadPage {
                       })
                     }
                   }, (post: PostItem) =>
-                    `${this.loadContentSeq}_${this.page}_${this.reverseOrder ? 'r' : 'f'}_${post.pid}_${post.rates.length}_${this.pollsRevision}_${this.votingPollId}_${this.blocklistSeq}_${post.pid === this.highlightPid ? '1' : '0'}_${this.justRatedPid === post.pid ? 'jr' : ''}`
+                    `${this.loadContentSeq}_${this.page}_${this.reverseOrder ? 'r' : 'f'}_${post.pid}_${post.rates.length}_${post.longjing}_${this.pollsRevision}_${this.votingPollId}_${this.blocklistSeq}_${post.pid === this.highlightPid ? '1' : '0'}_${this.justRatedPid === post.pid ? 'jr' : ''}`
                   )
                 }
                 .width('100%')

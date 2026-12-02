@@ -41,6 +41,7 @@ import {
   ThreadPageData,
   ThreadSummary,
   UploadedImage,
+  UserAssets,
   UserPostItem,
   UserProfilePageData
 } from '../model/Models';
@@ -86,6 +87,7 @@ import {
   GET_ME_QUERY,
   GET_MY_FAVORITE_BOOK_LISTS_QUERY,
   GET_NOTICE_COUNT_QUERY,
+  GET_USER_ASSETS_QUERY,
   GET_USER_BOOK_LISTS_QUERY,
   GET_USER_PUNCH_QUERY,
   LIKE_BOOK_REVIEW_MUTATION,
@@ -183,6 +185,7 @@ import {
   parseSinglePmMessage,
   parseThreadPageGraphql,
   parseTwoWayLoginResult,
+  parseUserAssets,
   parseUserPosts,
   parseUserProfilePage,
   parseUserPunch,
@@ -704,6 +707,19 @@ export class LkongApi {
       opts
     );
     return parseUserPunch(result.data);
+  }
+
+  async getMyAssets(uid: number = 0, shouldContinue?: () => boolean): Promise<UserAssets> {
+    const variables: UserUidVariables = { uid: uid > 0 ? uid : 0 };
+    const opts: GraphqlRequestOptions = { shouldContinue: shouldContinue };
+    const result = await GraphqlClient.getInstance().request(
+      'GetUserAssets',
+      variables,
+      GET_USER_ASSETS_QUERY,
+      true,
+      opts
+    );
+    return parseUserAssets(result.data);
   }
 
   async punch(): Promise<PunchInfo> {
