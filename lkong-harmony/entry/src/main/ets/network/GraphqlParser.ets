@@ -54,6 +54,7 @@ import {
   ThreadSummary,
   ThreadTag,
   TopThreadItem,
+  UserAssets,
   UserPostItem,
   UserProfile,
   UserProfilePageData
@@ -67,7 +68,7 @@ import {
 import { renderPostContent, renderPostSummary } from '../utils/ContentUtils';
 import { formatModifyActionText } from '../utils/PostComposerUtils';
 import { parseTimestampMs } from '../utils/TimeUtils';
-import { asRecord, pickArray, pickBoolean, pickNumber, pickObject, pickString } from './JsonUtils';
+import { asRecord, hasNumericField, pickArray, pickBoolean, pickNumber, pickObject, pickString } from './JsonUtils';
 
 /**
  * 纯 GraphQL 响应解析。
@@ -439,7 +440,8 @@ function parsePostItemRecord(record: Record<string, Object>, threadAuthorId: num
     contentHtml: pickString(record, ['content']),
     isAuthor: threadAuthorId > 0 && postUserId === threadAuthorId,
     quote: quote,
-    rates: parsePostRates(pickArray(record, ['rate']))
+    rates: parsePostRates(pickArray(record, ['rate'])),
+    longjing: pickNumber(record, ['longjing'])
   };
 }
 
@@ -858,6 +860,7 @@ export function parseUserProfilePage(data: Object, fallbackUid: number, page: nu
   const levelObj = pickObject(countObj, ['level']);
   const parsedUid = pickNumber(userObj, ['uid']);
   const uid = parsedUid > 0 ? parsedUid : fallbackUid;
+  const hasMoney = hasNumericField(countObj, 'money');
 
   const profile: UserProfile = {
     uid: uid,
@@ -876,7 +879,8 @@ export function parseUserProfilePage(data: Object, fallbackUid: number, page: nu
     digests: pickNumber(countObj, ['digests']),
     posts: pickNumber(countObj, ['posts']),
     threads: pickNumber(countObj, ['threads']),
-    money: pickNumber(countObj, ['money']),
+    hasMoney: hasMoney,
+    money: hasMoney ? pickNumber(countObj, ['money']) : 0,
     gems: pickNumber(countObj, ['gems']),
     levelName: pickString(levelObj, ['name']),
     levelColor: pickString(levelObj, ['color']),
@@ -891,6 +895,18 @@ export function parseUserProfilePage(data: Object, fallbackUid: number, page: nu
     profile: profile,
     threads: parseThreadArray(pickArray(root, ['content'])),
     page: page
+  };
+}
+
+export function parseUserAssets(data: Object): UserAssets {
+  const root = asRecord(data);
+  const countObj = pickObject(root, ['userCount']);
+  const hasMoney = hasNumericField(countObj, 'money');
+  return {
+    uid: pickNumber(countObj, ['uid']),
+    hasMoney: hasMoney,
+    money: hasMoney ? pickNumber(countObj, ['money']) : 0,
+    gems: pickNumber(countObj, ['gems'])
   };
 }
 

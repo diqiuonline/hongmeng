@@ -2,6 +2,7 @@ import { LengthMetrics } from '@kit.ArkUI';
 import { BlockKind, InlineKind, PollItem, PostBlock, PostInline, PostRateItem } from '../model/Models';
 import { parsePostBlocks, renderPostContent, renderPostSummary } from '../utils/ContentUtils';
 import { formatTime } from '../utils/TimeUtils';
+import { formatLongjingAmount } from '../utils/UiUtils';
 import {
   FontSizePreset,
   getTheme,
@@ -31,6 +32,7 @@ export struct PostCard {
   @Prop quoteAuthorName: string = '';
   @Prop @Watch('onQuoteChange') quoteContentHtml: string = '';
   @Prop @Watch('onRatesChange') rates: PostRateItem[] = [];
+  @Prop longjing: number = 0;
   @Prop initialRatesExpanded: boolean = false;
   @Prop polls: PollItem[] = [];
   @Prop votingPollId: string = '';
@@ -462,6 +464,26 @@ export struct PostCard {
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
+
+        if (this.longjing !== 0) {
+          Row({ space: 6 }) {
+            Text(
+              this.longjing > 0
+                ? `本帖获得 龙晶 ×${formatLongjingAmount(this.longjing)}`
+                : `本帖扣除 龙晶 ×${formatLongjingAmount(this.longjing)}`
+            )
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(
+                this.longjing > 0 ? getTheme(this.isDark).bannerText : getTheme(this.isDark).dangerText
+              )
+          }
+          .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+          .backgroundColor(
+            this.longjing > 0 ? getTheme(this.isDark).bannerBg : getTheme(this.isDark).dangerBg
+          )
+          .borderRadius(8)
+        }
 
         if (this.rates.length > 0) {
           Column({ space: 6 }) {

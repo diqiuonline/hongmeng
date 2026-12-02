@@ -34,7 +34,7 @@ import { safeAvatarInitial } from '../utils/AvatarUtils';
 import { extractImagesFromPosts } from '../utils/ContentUtils';
 import { formatTime } from '../utils/TimeUtils';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
-import { copyTextToClipboard, getHostContext, showToast } from '../utils/UiUtils';
+import { copyTextToClipboard, formatGems, getHostContext, showToast } from '../utils/UiUtils';
 
 const ITEMS_PER_PAGE: number = 20;
 const USER_REPORT_PRESETS: string[] = ['恶意攻击/辱骂', '广告/垃圾营销账号', '冒充他人/违规资料', '恶意刷屏灌水'];
@@ -178,6 +178,9 @@ export struct UserProfilePage {
       }
       this.profile = data.profile;
       this.resolvedUid = data.profile.uid;
+      if (this.isSelf() && !data.profile.hasMoney) {
+        this.fillSelfMoneyIfMissing(shouldContinue);
+      }
       this.threads = data.threads;
       this.page = 1;
       this.hasMoreThreads = this.computeHasMore(data.threads.length, 1, data.profile.threads);
@@ -488,7 +491,8 @@ export struct UserProfilePage {
       contentHtml: item.contentHtml,
       isAuthor: true,
       quote: null,
-      rates: []
+      rates: [],
+      longjing: 0
     };
     const images = extractImagesFromPosts([tempPost]);
     let idx = -1;
@@ -546,6 +550,59 @@ export struct UserProfilePage {
     AppNavigator.getInstance().push(Routes.MESSAGE_CHAT, params);
   }
 
+  private cloneUserProfile(
+    source: UserProfile,
+    isFollow: boolean,
+    followers: number,
+    hasMoney: boolean,
+    money: number
+  ): UserProfile {
+    return {
+      uid: source.uid,
+      name: source.name,
+      avatarUrl: source.avatarUrl,
+      dateline: source.dateline,
+      points: source.points,
+      gender: source.gender,
+      status: source.status,
+      adminLevel: source.adminLevel,
+      isFollow: isFollow,
+      verifyInfo: source.verifyInfo,
+      verifyType: source.verifyType,
+      followings: source.followings,
+      followers: followers,
+      digests: source.digests,
+      posts: source.posts,
+      threads: source.threads,
+      hasMoney: hasMoney,
+      money: money,
+      gems: source.gems,
+      levelName: source.levelName,
+      levelColor: source.levelColor,
+      levelNum: source.levelNum
+    };
+  }
+
+  private async fillSelfMoneyIfMissing(shouldContinue: () => boolean): Promise<void> {
+    try {
+      const info = await LkongApi.getInstance().getMyAccountBindInfo();
+      if (!shouldContinue() || this.profile === null) {
+        return;
+      }
+      if (info.money >= 0) {
+        this.profile = this.cloneUserProfile(
+          this.profile,
+          this.profile.isFollow,
+          this.profile.followers,
+          true,
+          info.money
+        );
+      }
+    } catch (error) {
+      // 本人兜底拉取失败时保留现有展示，不弹出报错打扰浏览。
+    }
+  }
+
   private async toggleFollow(): Promise<void> {
     if (this.profile === null || this.profile.uid <= 0 || this.followSubmitting) {
       return;
@@ -567,29 +624,13 @@ export struct UserProfilePage {
         const nextFollowers = nextFollow
           ? current.followers + 1
           : Math.max(0, current.followers - 1);
-        this.profile = {
-          uid: current.uid,
-          name: current.name,
-          avatarUrl: current.avatarUrl,
-          dateline: current.dateline,
-          points: current.points,
-          gender: current.gender,
-          status: current.status,
-          adminLevel: current.adminLevel,
-          isFollow: nextFollow,
-          verifyInfo: current.verifyInfo,
-          verifyType: current.verifyType,
-          followings: current.followings,
-          followers: nextFollowers,
-          digests: current.digests,
-          posts: current.posts,
-          threads: current.threads,
-          money: current.money,
-          gems: current.gems,
-          levelName: current.levelName,
-          levelColor: current.levelColor,
-          levelNum: current.levelNum
-        };
+        this.profile = this.cloneUserProfile(
+          current,
+          nextFollow,
+          nextFollowers,
+          current.hasMoney,
+          current.money
+        );
         const prevSeq = AppStorage.get<number>(KEY_USER_FOLLOW_SEQ);
         AppStorage.setOrCreate(KEY_USER_FOLLOW_SEQ, (prevSeq === undefined ? 0 : prevSeq) + 1);
         showToast(this.getUIContext(), nextFollow ? `已关注 ${this.displayName()}` : `已取消关注 ${this.displayName()}`);
@@ -1219,7 +1260,14 @@ export struct UserProfilePage {
                         this.renderStatCell('粉丝 ›', `${this.profile.followers}`, () => {
                           this.openRelationPage(1);
                         })
-                        this.renderStatCell('龙币 / 龙晶', `${this.profile.money} / ${this.profile.gems}`)
+                        if (this.profile.hasMoney) {
+                          this.renderStatCell(
+                            '龙币 / 龙晶',
+                            `${this.profile.money} / ${formatGems(this.profile.gems)}`
+                          )
+                        } else {
+                          this.renderStatCell('龙晶', formatGems(this.profile.gems))
+                        }
                       }
                       .width('100%')
 

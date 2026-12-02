@@ -7,7 +7,7 @@
 ## 1. 功能特性
 
 ### 首页与导航交互
-- **底部 4 Tab 原生左右滑动**：支持「版块 / 热帖 / 常用 / 我的」手势滑动切换、双击当前 Tab 快速回顶、返回键优先回到首页「版块」Tab；排序编辑模式下自动锁定横向滑动防止误触。
+- **底部 4 Tab 原生左右滑动**：支持「版块 / 热帖 / 常用 / 我的」手势滑动切换、双击当前 Tab 快速回顶、返回键优先回到首页「版块」Tab；排序编辑模式下自动锁定横向滑动防止误触，「我的」Tab 顶部卡片同步展示登录用户龙币与龙晶资产。
 - **版块管理**：未登录即可浏览版块导航，支持常用版块置顶、置首、上移、下移与恢复默认顺序（本地 `Preferences` 持久化）。
 - **全站热帖与消息角标**：支持查看全站今日热门帖子排行（自动应用黑名单与关键词屏蔽）；顶部与「我的」Tab 实时汇总未读通知与私信数量角标。
 - **外部深链直达**：声明 `https://www.lkong.com`、`m.lkong.com`、`lkong.com` App Linking / Deep Linking，外部点击龙空帖子、版块、用户、书籍、书单或书评链接可直接唤起应用内页面。
@@ -15,7 +15,7 @@
 ### 版块浏览与帖子阅读
 - **版块多分类滑动切换**：版块页展示版块头部简介、官方云端「关注版块」与本机「置顶常用」开关、可折叠置顶帖区，以及「全部 / 热门（今日热门）/ 最新 / 精华」4 个 Tab 左右滑动切换、`LazyForEach` 虚拟列表、跳页弹窗与发新帖。
 - **原生图文混排**：支持 Slate / TipTap JSON 与旧帖 HTML 中的标题、加粗/斜体/下划线/删除线、代码块、引用块、分割线、列表、视频卡片、投票卡片、龙空动态表情与自适应图片；楼层正文支持原生文本选中复制。
-- **帖子详情增强**：支持引用楼层折叠/展开与点击直达原楼层、官方投票查看与单选/多选投票提交、楼层龙币评分展示与提交、`pid` 楼层精准定位高亮、倒序看帖、只看作者/只看指定楼层作者、快速跳页与跳楼层号、上次阅读进度自动续读、复制楼层正文/直链、官方举报与一键拉黑作者，以及识别 `lkong.com` 站内链接直接应用内打开。
+- **帖子详情增强**：支持引用楼层折叠/展开与点击直达原楼层、官方投票查看与单选/多选投票提交、楼层龙晶奖励/扣除与龙币评分展示及提交、`pid` 楼层精准定位高亮、倒序看帖、只看作者/只看指定楼层作者、快速跳页与跳楼层号、上次阅读进度自动续读、复制楼层正文/直链、官方举报与一键拉黑作者，以及识别 `lkong.com` 站内链接直接应用内打开。
 - **多图看图与免权限保存**：全屏多图看图器支持 `Swiper` 左右切换、双指捏合缩放、双击放大/复位与单指拖移，自动切换深色状态栏图标，并通过系统安全控件 `SaveButton` 免存储写权限按魔数准确保存原图（JPG/PNG/GIF/WebP）至系统相册。
 
 ### 发帖、回帖与编辑
@@ -32,7 +32,7 @@
 - **每日自动签到（默认开启）**：已登录状态下启动应用或跨天切回前台时自动检测并完成当日签到，可在「设置」页随时开启或关闭。
 
 ### 个人主页、社交关系、收藏夹、搜索与私信
-- **个人主页与社交关系**：支持查看本人与任意坛友资料、积分/等级徽章、复制 UID、关注/取关、拉黑/移出黑名单、举报与发私信；点击顶部「关注 / 粉丝 / TA 的版块」可进入 `UserRelationPage` 分页管理；内置「主题 / 帖子（默认折叠可一键全部展开图文详情）/ 精华 / 收藏夹」4 个 Tab 左右滑动切换并直达原帖高亮楼层。
+- **个人主页与社交关系**：支持查看本人（含龙币 / 龙晶）与任意坛友（仅展示公开龙晶）资料、积分/等级徽章、复制 UID、关注/取关、拉黑/移出黑名单、举报与发私信；点击顶部「关注 / 粉丝 / TA 的版块」可进入 `UserRelationPage` 分页管理；内置「主题 / 帖子（默认折叠可一键全部展开图文详情）/ 精华 / 收藏夹」4 个 Tab 左右滑动切换并直达原帖高亮楼层。
 - **纯云端收藏夹**：直连龙空云端收藏分组接口，支持分组增改删、帖子主楼与单楼层弹窗收藏/移出、分组明细分页浏览及删空末页自动回退。
 - **综合搜索**：支持帖子（相关度/热度/最新排序、关键词高亮与游标翻页）、版块（支持列表内快捷关注）、用户（支持列表内快捷关注）与书籍 4 个 Tab，支持单条删除最近搜索历史并应用黑名单过滤。
 - **消息通知与私信**：站内通知（回复/版务/系统公告弹窗详情）、`@我`、我的评分、新增粉丝（快捷回关）与私信会话 5 个 Tab 左右滑动切换并触底自动加载更多；独立私信聊天页支持 `LazyForEach` 历史锚点无抖动加载、多行输入与官方表情、收发文本/图片私信、15s 可见态自动轮询与删除消息。
@@ -97,7 +97,7 @@ hdc install -r entry/build/default/outputs/default/entry-default-signed.hap
 ```text
 lkong-harmony/
 ├─ AppScope/
-│  ├─ app.json5                       # 应用包名与版本信息（当前 1.6.1 / 1006001）
+│  ├─ app.json5                       # 应用包名与版本信息（当前 1.6.2 / 1006002）
 │  └─ resources/base/element/string.json
 ├─ entry/src/main/
 │  ├─ module.json5                    # 权限（仅 INTERNET）、phone+tablet 与 lkong.com 深链声明
@@ -141,7 +141,7 @@ GraphQL API:  https://api.lkong.com/api
 ```
 
 客户端完整对接了：
-- **账号与认证**：`Login`、`TwoWayLogin`、`GetMe`、`GetMyAccountBindInfo`、`ChangeGender`、`SendIdentityVerifyCode`、`VerifyIdentityCode`、`ChangePassword`、`SendNewEmailCode`、`ChangeUserEmail`、`SendNewPhoneCode`、`ChangeUserPhone`
+- **账号与认证**：`Login`、`TwoWayLogin`、`GetMe`、`GetUserAssets`、`GetMyAccountBindInfo`、`ChangeGender`、`SendIdentityVerifyCode`、`VerifyIdentityCode`、`ChangePassword`、`SendNewEmailCode`、`ChangeUserEmail`、`SendNewPhoneCode`、`ChangeUserPhone`
 - **版块与帖子**：`GetUserPunch`、`Punch`、`ViewHotThreads`、`ViewForum`、`ViewForumHotThreads`、`ViewForumPage`、`FollowForum`、`ViewThread`、`VotePoll`、`BasePost`、`EditPost`、`Reply`、`NewThread`、`Rate`、`CreateReportPost`、`CreateReportUser`
 - **社交、通知、私信与屏蔽**：`FollowUser`、`UserFollows`、`UserFans`、`UserForums`、`UserBlacklist`、`BlockUser`、`DelBlacklistUser`、`QuickSearchUsers`、`GetNoticeCount`、`ViewNotices`、`ViewAtMe`、`ViewRateNotice`、`ViewFansNotice`、`ViewLastUsersMessages`、`ViewUserMessages`、`SendMessage`、`SendImageMessage`、`DelMessage`、`DelUserMessage`
 - **搜索、用户主页与云端收藏夹**：`SearchThreads`、`SearchForums`、`SearchUsers`、`SearchBooks`、`ViewUserProfilePage`、`ViewUserThreadsPage`、`ViewUserContentsPage` 及云端收藏夹全套操作

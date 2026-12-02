@@ -35,6 +35,14 @@ export const GET_USER_PUNCH_QUERY = `query GetUserPunch {
   }
 }`;
 
+export const GET_USER_ASSETS_QUERY = `query GetUserAssets($uid: Int!) {
+  userCount(uid: $uid) {
+    uid
+    money
+    gems
+  }
+}`;
+
 export const PUNCH_MUTATION = `mutation Punch {
   punch {
     uid
@@ -152,6 +160,7 @@ export const POST_LIST_FRAGMENT = `fragment postListComponent on Query {
     pid
     content
     dateline
+    longjing
     quote {
       pid
       status
@@ -312,6 +321,7 @@ export const VIEW_USER_PROFILE_PAGE_QUERY = `query ViewUserProfilePage($uid: Int
     isFollow
   }
   userCount(uid: $uid) {
+    uid
     followings
     followers
     digests

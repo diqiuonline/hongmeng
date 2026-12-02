@@ -1,4 +1,4 @@
-import { ApiError, CurrentUser, ErrorKind, Forum, HotThread, NoticeCount, PunchInfo } from '../model/Models';
+import { ApiError, CurrentUser, ErrorKind, Forum, HotThread, NoticeCount, PunchInfo, UserAssets } from '../model/Models';
 import { LkongApi } from '../network/LkongApi';
 import { BlocklistPrefs } from '../store/BlocklistPrefs';
 import { CookieStore } from '../store/CookieStore';
@@ -28,7 +28,7 @@ import { safeAvatarInitial } from '../utils/AvatarUtils';
 import { formatNoticeUnreadBadge, getVisibleUnreadTotal } from '../utils/PostComposerUtils';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
 import { formatClockTime, getLocalDateKey } from '../utils/TimeUtils';
-import { getHostContext, showToast } from '../utils/UiUtils';
+import { formatGems, getHostContext, showToast } from '../utils/UiUtils';
 import { AccountSecurityPage } from './AccountSecurityPage';
 import { BookDetailPage } from './BookDetailPage';
 import { BookHubPage } from './BookHubPage';
@@ -82,6 +82,7 @@ struct Index {
 
   @State avatarFailed: boolean = false;
   @State noticeCount: NoticeCount | null = null;
+  @State myAssets: UserAssets | null = null;
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
   @StorageProp(KEY_AUTO_PUNCH_ENABLED) autoPunchEnabled: boolean = true;
@@ -98,6 +99,8 @@ struct Index {
   private mineScroller: Scroller = new Scroller();
   private bootstrapped: boolean = false;
   private lastNoticeFetchAt: number = 0;
+  private lastAssetsFetchAt: number = 0;
+  private assetsLoading: boolean = false;
   private lastPunchLoadedDate: string = '';
   private autoPunchAttemptedKey: string = '';
 
@@ -138,6 +141,8 @@ struct Index {
     this.autoPunchAttemptedKey = '';
     this.noticeCount = null;
     this.lastNoticeFetchAt = 0;
+    this.myAssets = null;
+    this.lastAssetsFetchAt = 0;
     this.rawHotThreads = [];
     this.hotThreads = [];
     this.hotLoaded = false;
@@ -152,6 +157,7 @@ struct Index {
     this.loadForums(false);
     this.loadPunchInfo(true);
     this.loadNoticeCount(true);
+    this.loadMyAssets(true);
     if (this.activeTab === 1) {
       this.loadHotThreads(false);
     }
@@ -214,6 +220,8 @@ struct Index {
       this.hotNeedLogin = false;
       this.noticeCount = null;
       this.lastNoticeFetchAt = 0;
+      this.myAssets = null;
+      this.lastAssetsFetchAt = 0;
       return;
     }
 
@@ -226,6 +234,7 @@ struct Index {
       this.loadForums(false);
       this.loadPunchInfo(true);
       this.loadNoticeCount(true);
+      this.loadMyAssets(true);
       if (this.activeTab === 1) {
         this.loadHotThreads(false);
       }
@@ -241,6 +250,9 @@ struct Index {
     if (noticeDirty === true || Date.now() - this.lastNoticeFetchAt > 30000) {
       AppStorage.setOrCreate(KEY_NOTICE_COUNT_DIRTY, false);
       this.loadNoticeCount(false);
+    }
+    if (this.activeTab === 3 || Date.now() - this.lastAssetsFetchAt > 60000) {
+      this.loadMyAssets(false);
     }
     if (this.activeTab === 1 && this.hotNeedLogin && !this.hotLoading) {
       this.loadHotThreads(false);
@@ -305,6 +317,7 @@ struct Index {
     if (this.loggedIn) {
       await this.loadPunchInfo(true);
       this.loadNoticeCount(true);
+      this.loadMyAssets(true);
       LkongApi.getInstance().getUserBlacklist(1).catch(() => {
       });
     }
@@ -327,6 +340,7 @@ struct Index {
     if (this.loggedIn) {
       await this.loadPunchInfo(true);
       this.loadNoticeCount(true);
+      this.loadMyAssets(true);
     }
     this.pinnedRefreshing = false;
     this.mineRefreshing = false;
@@ -446,6 +460,34 @@ struct Index {
     }
   }
 
+  private async loadMyAssets(force: boolean = false): Promise<void> {
+    if (!CookieStore.getInstance().hasCookie()) {
+      this.myAssets = null;
+      this.lastAssetsFetchAt = 0;
+      return;
+    }
+    if (this.assetsLoading) {
+      return;
+    }
+    if (!force && this.myAssets !== null && Date.now() - this.lastAssetsFetchAt < 15000) {
+      return;
+    }
+    const epoch = this.sessionEpoch;
+    const uid = this.currentUser !== null && this.currentUser.uid > 0 ? this.currentUser.uid : 0;
+    this.assetsLoading = true;
+    try {
+      const assets = await LkongApi.getInstance().getMyAssets(uid);
+      if (this.sessionEpoch === epoch && CookieStore.getInstance().hasCookie()) {
+        this.myAssets = assets;
+        this.lastAssetsFetchAt = Date.now();
+      }
+    } catch (error) {
+      // 资产拉取失败静默保留现有展示，不弹窗干扰首页浏览。
+    } finally {
+      this.assetsLoading = false;
+    }
+  }
+
   private noticeEntrySubtitle(): string {
     const total = getVisibleUnreadTotal(this.noticeCount);
     if (this.noticeCount === null || total <= 0) {
@@ -476,6 +518,7 @@ struct Index {
           ? `已自动签到！已连续签到 ${result.punchDay} 天`
           : `签到成功！已连续签到 ${result.punchDay} 天`
       );
+      this.loadMyAssets(true);
     } catch (error) {
       const message = error instanceof ApiError ? error.message : '签到失败，请稍后重试。';
       if (isAuto) {
@@ -512,6 +555,8 @@ struct Index {
     this.activeTab = index;
     if (index === 1 && !this.hotLoaded && !this.hotLoading) {
       this.loadHotThreads(false);
+    } else if (index === 3 && this.loggedIn) {
+      this.loadMyAssets(false);
     }
   }
 
@@ -1102,53 +1147,80 @@ struct Index {
       Scroll(this.mineScroller) {
         Column({ space: 12 }) {
           if (this.loggedIn) {
-            Row({ space: 12 }) {
-              if (this.currentUser !== null && this.currentUser.avatar.length > 0 && !this.avatarFailed) {
-                Image(this.currentUser.avatar)
-                  .width(52)
-                  .height(52)
-                  .borderRadius(26)
-                  .objectFit(ImageFit.Cover)
-                  .onError(() => {
-                    this.avatarFailed = true;
-                  })
-              } else {
-                Text(safeAvatarInitial(this.currentUser !== null ? this.currentUser.name : '我'))
-                  .width(52)
-                  .height(52)
-                  .borderRadius(26)
-                  .backgroundColor(getTheme(this.isDark).accentBg)
-                  .fontColor(getTheme(this.isDark).accent)
-                  .fontSize(22)
-                  .fontWeight(FontWeight.Medium)
-                  .textAlign(TextAlign.Center)
-              }
+            Column({ space: 10 }) {
+              Row({ space: 12 }) {
+                if (this.currentUser !== null && this.currentUser.avatar.length > 0 && !this.avatarFailed) {
+                  Image(this.currentUser.avatar)
+                    .width(52)
+                    .height(52)
+                    .borderRadius(26)
+                    .objectFit(ImageFit.Cover)
+                    .onError(() => {
+                      this.avatarFailed = true;
+                    })
+                } else {
+                  Text(safeAvatarInitial(this.currentUser !== null ? this.currentUser.name : '我'))
+                    .width(52)
+                    .height(52)
+                    .borderRadius(26)
+                    .backgroundColor(getTheme(this.isDark).accentBg)
+                    .fontColor(getTheme(this.isDark).accent)
+                    .fontSize(22)
+                    .fontWeight(FontWeight.Medium)
+                    .textAlign(TextAlign.Center)
+                }
 
-              Column({ space: 4 }) {
-                Text(
-                  this.currentUser !== null && this.currentUser.name.length > 0
-                    ? this.currentUser.name
-                    : '已登录用户'
-                )
-                  .fontSize(16)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(getTheme(this.isDark).textPrimary)
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                Text(
-                  this.currentUser !== null && this.currentUser.uid > 0
-                    ? `UID ${this.currentUser.uid} · 点击查看个人资料与主题`
-                    : '点击查看个人资料与主题'
-                )
+                Column({ space: 4 }) {
+                  Text(
+                    this.currentUser !== null && this.currentUser.name.length > 0
+                      ? this.currentUser.name
+                      : '已登录用户'
+                  )
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(getTheme(this.isDark).textPrimary)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(
+                    this.currentUser !== null && this.currentUser.uid > 0
+                      ? `UID ${this.currentUser.uid} · 点击查看个人资料与主题`
+                      : '点击查看个人资料与主题'
+                  )
+                    .fontSize(12)
+                    .fontColor(getTheme(this.isDark).textSecondary)
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+
+                Text('资料 >')
                   .fontSize(12)
-                  .fontColor(getTheme(this.isDark).textSecondary)
+                  .fontColor(getTheme(this.isDark).accent)
               }
-              .layoutWeight(1)
-              .alignItems(HorizontalAlign.Start)
+              .width('100%')
 
-              Text('资料 >')
-                .fontSize(12)
-                .fontColor(getTheme(this.isDark).accent)
+              if (this.myAssets !== null) {
+                Divider().color(getTheme(this.isDark).divider).strokeWidth(1)
+
+                Row({ space: 8 }) {
+                  if (this.myAssets.hasMoney) {
+                    Text(`龙币 ${this.myAssets.money}`)
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(getTheme(this.isDark).accent)
+                      .backgroundColor(getTheme(this.isDark).accentBg)
+                      .borderRadius(6)
+                      .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                  }
+                  Text(`龙晶 ${formatGems(this.myAssets.gems)}`)
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(getTheme(this.isDark).bannerText)
+                    .backgroundColor(getTheme(this.isDark).bannerBg)
+                    .borderRadius(6)
+                    .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                }
+                .width('100%')
+              }
             }
             .width('100%')
             .padding(14)
