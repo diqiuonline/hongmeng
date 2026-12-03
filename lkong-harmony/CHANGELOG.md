@@ -6,6 +6,36 @@
 
 ## 版本变更记录
 
+### [1.7.0] - 2026-12-03
+
+#### 新增与优化（Added & Improved）
+- **书库、书单与书评体验完善（`BookHubPage.ets` / `BookDetailPage.ets` / `BookListDetailPage.ets` / `BookReviewDetailPage.ets`）**：
+  - `BookHubPage` 对齐官网 `BookCatalog` 枚举参数（`HOT` / `NEWEST` 排序与 `GTE_2000K`「200万字以上」档位），书评列表统一展示星级评分与 `#F5600E` `龙粮`徽章，并新增 `KEY_SESSION_EPOCH` 与 `KEY_BOOK_DATA_DIRTY` 跨页自动同步。
+  - `BookDetailPage` 新增 5★→1★ 评分分布进度条与锁定/封禁状态提示，支持标签多行折行（`Flex`）、评分/发文联动刷新聚合分与分布统计。
+  - `BookListDetailPage` 新增头部封面展示与「默认收录 / 按评分排序」（`ADDED_DESC` / `RATING_DESC`）切换；`BookReviewDetailPage` 新增精确回复页数/末页判定、`PostCard` 头像与黑名单折叠支持、引用点击直达原楼层及 `龙粮`徽章展示。
+- **个人主页扩展「TA 的书单」Tab 与全站联动（`UserProfilePage.ets` / `UserRelationPage.ets` / `FavoritesPage.ets` / `FavoriteDetailPage.ets` / `SearchPage.ets`）**：
+  - `UserProfilePage` 扩展第 5 个「书单」Tab，支持分页浏览用户创建或收藏的书单并直达书单详情；接入关注关系、收藏夹与个人资产变更的全局脏标记联动。
+  - 统一 `UserRelationPage` 关注/粉丝双向本地状态同步与 `Scroller` 回顶；`FavoritesPage` 与 `FavoriteDetailPage` 新增 `KEY_FAVORITES_DIRTY` 跨页刷新、点击版块名直达版块与非末页删条自动补齐；`SearchPage` 隐藏对自身的关注按钮并补齐屏蔽过滤与空状态提示。
+- **消息通知、私信与设置能力增强（`NotificationsPage.ets` / `MessageChatPage.ets` / `SettingsPage.ets`）**：
+  - `NotificationsPage` 在 `@我` 卡片补充书籍元信息与引用摘要展示，优化 2 人回复拼接文案并确保版务通知原因完整可读；`MessageChatPage` 下拉刷新无损保留历史聊天记录，支持近底自动滚屏跟踪，并将发送正文编码为官网 Slate JSON 结构。
+  - `SettingsPage` 支持递归清理应用沙箱与 `applicationContext` 双缓存目录并报告跳过计数，云端黑名单弹窗新增分页加载，5 项本地清理与重置操作统一接入二次确认弹窗。
+
+#### 修复（Fixed）
+- **状态响应式与跨账号隔离（`Index.ets` / `ForumPage.ets` / `ThreadPage.ets` / `UserProfilePage.ets` / `UserRelationPage.ets` / `store/*` / `network/*`）**：
+  - 修复 `Index`「我的」Tab、`UserProfilePage` 统计格与 `UserRelationPage` 因 `@Builder` 值传递 `@State` 导致的局部界面不随异步数据刷新的 P0 问题。
+  - 修复换号/退出或后台请求未完成引起的旧数据回写与竞态问题：补齐多 Tab 请求序号、游标防重复死循环检查、登录状态冷启动错峰拉取与全站页面 `KEY_SESSION_EPOCH` / `ErrorKind.AUTH` 统一鉴权跳转。
+  - 修复 `BookDetailPage` 与 `BookReviewDetailPage` 点击「踩」取消已有点赞时点赞数未扣减 1 的问题；统一区分书籍均分（`formatBookAvgScore` `÷ 10`）与书评星级（`formatReviewStarScore` `1~5 星`）。
+- **编辑器、看图、弹窗与输入安全修复（`ComposePage.ets` / `MessageChatPage.ets` / `ImageViewerOverlay.ets` / `AccountSecurityPage.ets` / `LoginPage.ets`）**：
+  - 修复 `ComposePage` 移除或调序附件后正文图片占位符未重映射、`backspaceAtCaret` 在光标首位误删末尾字符及草稿防抖离开未即时落盘的问题，接入 `16ms` `syncCaretLater` 延时定位、`@提及` 头像展示与 `canIUse` 软键盘安全收起守卫。
+  - 修复 `MessageChatPage` 同 URL 多图查看定位漂移、宽图在气泡内无约束溢出的问题，并在删除消息时递增 `loadGen` 避免轮询回填已删记录。
+  - 修复 `ImageViewerOverlay` 单图异常时重加载计数器全局共享导致的误判，改为按图独立计数重试；为全站多处交互弹窗统一补充 `Scroll` 滚动容器以防小屏与横屏内容截断。
+  - 修复 `AccountSecurityPage` 切换账号/验证方式未清理定时器与倒计时、修改密码非鉴权失败误清空输入及未校验邮箱/手机号格式的问题；`LoginPage` 改为仅在密码鉴权错误时清空密码，其余网络/限流失败保留输入方便重试，并在离开/切输入时清理 2FA 临时态。
+
+#### 变更（Changed）
+- 升级 `AppScope/app.json5` 至 `1.7.0`（`versionCode: 1007000`），同步更新 `AppConfig.APP_VERSION` 为 `'1.7.0'`、`lkong-harmony/README.md`、`lkong-harmony/CHANGELOG.md` 与仓库根 `README.md`。
+
+---
+
 ### [1.6.2] - 2026-12-02
 
 #### 修复（Fixed）
@@ -261,6 +291,7 @@
 | **v1.6.0** | 2026-11-30 | 已实装 | AssetStore 加密凭据、全站 P0/P1 稳定性与虚拟列表重构、投票/举报/云端黑名单/版块关注/关注粉丝页、书评/书单/书库全套模块、账号安全与绑定管理、平板与深链适配 |
 | **v1.6.1** | 2026-12-01 | 已实装（已发布签名） | 修复楼层投票 `permission` 误判导致无法投票问题；修复账号安全页邮箱字母数字验证码无法输入字母问题 |
 | **v1.6.2** | 2026-12-02 | 已实装（已发布签名） | 修复个人主页龙晶 `÷ 100` 换算与他人主页隐藏私密龙币；补充首页「我的」Tab 资产徽章与帖子/书评楼层 `post.longjing` 龙晶奖惩展示 |
+| **v1.7.0** | 2026-12-03 | 已实装（已发布签名） | 全站响应式与 `@Builder` 刷新修复、个人主页「书单」Tab、书库/评分分布与书单排序、私信 Slate JSON 与全站弹窗滚动加固 |
 
 ---
 
@@ -294,3 +325,7 @@
 - **安全与稳定性**：`AssetStoreKit` / HUKS 加密保存会话、禁用云备份、`KEY_SESSION_EPOCH` 跨页会话隔离、虚拟化列表（`LazyForEach`）、无损编辑告警与全站竞态/内存清理。
 - **社区与内容补全**：版块关注/置顶帖、投票提交、举报与云端黑名单 + 本机关键词屏蔽、关注/粉丝/关注版块页、倒序看帖与阅读进度续读、`@提及` 联想、书评/书单/龙空书库全套模块及账号安全与绑定管理。
 - **系统适配**：手机与平板双端声明、深浅/看图状态栏图标协调、键盘 `RESIZE` 避让与 `lkong.com` 外部深链唤起。
+
+#### 6. v1.7.0 — 全站深度修复、响应式与体验加固（2026-12-03，已实装）
+- **全站响应式与多账号隔离**：修复首页、个人主页与关系页 `@Builder` 值传递不刷新问题；全站接入 `KEY_SESSION_EPOCH` / `KEY_ASSETS_DIRTY` / `KEY_FAVORITES_DIRTY` / `KEY_BOOK_DATA_DIRTY` / `KEY_USER_FOLLOW_SEQ` / `KEY_NOTICE_COUNT_DIRTY` 脏标记与请求序号防竞态。
+- **功能完善与安全加固**：个人主页扩展「书单」Tab，书籍详情补全 5★~1★ 评分分布、书单排序切换、书评引用跳楼与 `龙粮` 徽章；私信改发官网 Slate JSON 与图片宽度约束；全站补充小屏弹窗 `Scroll` 滚动及设置页敏感操作二次确认与双缓存目录递归清理。

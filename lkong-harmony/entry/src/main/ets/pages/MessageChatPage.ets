@@ -19,17 +19,18 @@ import { ImageViewerOverlay } from '../components/ImageViewerOverlay';
 import { LinkActionDialog } from '../components/LinkActionDialog';
 import { PostImage } from '../components/PostImage';
 import { StateView } from '../components/StateView';
-import { KEY_NOTICE_COUNT_DIRTY, KEY_PM_LIST_DIRTY } from '../utils/AppConfig';
+import { KEY_NOTICE_COUNT_DIRTY, KEY_PM_LIST_DIRTY, KEY_SESSION_EPOCH } from '../utils/AppConfig';
 import { AppNavigator, MessageChatRouteParams, Routes, UserProfileRouteParams } from '../utils/AppRouter';
 import { safeAvatarInitial } from '../utils/AvatarUtils';
-import { parsePostBlocks } from '../utils/ContentUtils';
+import { parsePmMessageBlocks } from '../utils/ContentUtils';
 import { pickImageUris, prepareAndUploadImage } from '../utils/ImageUploadUtils';
 import {
+  buildPostContentJson,
   formatEmotionToken,
   insertTextAt,
   removeTokenOrCharAt
 } from '../utils/PostComposerUtils';
-import { formatTime } from '../utils/TimeUtils';
+import { formatTime, parseTimestampMs } from '../utils/TimeUtils';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
 import { getHostContext, showToast } from '../utils/UiUtils';
 
@@ -67,6 +68,21 @@ export struct MessageChatPage {
   @State viewerIndex: number = 0;
 
   @StorageProp(KEY_IS_DARK) @Watch('onThemeChange') isDark: boolean = false;
+  @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChange') sessionEpoch: number = 0;
+
+  private isNearBottom: boolean = true;
+
+  onSessionEpochChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    this.myUid = 0;
+    this.draftText = '';
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
+    this.isNearBottom = true;
+    this.loadLatest(true, false);
+  }
 
   onThemeChange(): void {
     this.messageDataSource.notifyDataReload();
@@ -95,7 +111,12 @@ export struct MessageChatPage {
 
   private hideKeyboard(): void {
     try {
-      inputMethod.getController().stopInputSession();
+      if (!canIUse('SystemCapability.MiscServices.InputMethodFramework')) {
+        return;
+      }
+      inputMethod.getController().stopInputSession().catch(() => {
+        // 忽略软键盘收起异常。
+      });
     } catch (error) {
       // 忽略软键盘收起异常。
     }
@@ -145,8 +166,15 @@ export struct MessageChatPage {
     }
   }
 
+  private msgDedupKey(msg: PmMessageItem): string {
+    if (msg.id.length > 0) {
+      return `id:${msg.id}`;
+    }
+    return `anon:${msg.uid}_${msg.dateline}_${msg.content}`;
+  }
+
   private cacheKeyFor(msg: PmMessageItem): string {
-    return `${msg.id}_${msg.content.length}_${msg.dateline}`;
+    return `${this.msgDedupKey(msg)}_${msg.content.length}`;
   }
 
   private getParsedBlocks(msg: PmMessageItem): PostBlock[] {
@@ -155,7 +183,7 @@ export struct MessageChatPage {
     if (cached !== undefined) {
       return cached;
     }
-    const parsed = parsePostBlocks(msg.content);
+    const parsed = parsePmMessageBlocks(msg.content);
     this.blockCache.set(key, parsed);
     return parsed;
   }
@@ -166,7 +194,7 @@ export struct MessageChatPage {
       const key = this.cacheKeyFor(msg);
       nextKeys.add(key);
       if (!this.blockCache.has(key)) {
-        this.blockCache.set(key, parsePostBlocks(msg.content));
+        this.blockCache.set(key, parsePmMessageBlocks(msg.content));
       }
     }
     // 清理已被移除消息的旧缓存
@@ -190,9 +218,9 @@ export struct MessageChatPage {
       copy.push(item);
     }
     copy.sort((a: PmMessageItem, b: PmMessageItem) => {
-      const ta = Number(a.dateline);
-      const tb = Number(b.dateline);
-      if (!isNaN(ta) && !isNaN(tb) && ta !== tb) {
+      const ta = parseTimestampMs(a.dateline);
+      const tb = parseTimestampMs(b.dateline);
+      if (ta > 0 && tb > 0 && ta !== tb) {
         return ta - tb;
       }
       const cmp = a.dateline.localeCompare(b.dateline);
@@ -219,6 +247,9 @@ export struct MessageChatPage {
     this.loadingOlder = false;
     this.errorMessage = '';
     this.needLogin = false;
+    const prevMessages = fromPull ? this.messages : [];
+    const prevHasMore = this.hasMore;
+    const prevNextDate = this.nextDate;
     try {
       if (this.myUid <= 0) {
         this.myUid = await this.resolveMyUid();
@@ -231,13 +262,40 @@ export struct MessageChatPage {
       if (this.disappeared || this.loadGen !== gen) {
         return;
       }
-      const sorted = this.sortAscending(res.items);
-      this.syncMessageList(sorted);
-      this.hasMore = res.hasMore && res.nextDate.length > 0;
-      this.nextDate = res.nextDate;
+      if (fromPull && prevMessages.length > 0) {
+        const seen = new Set<string>();
+        const merged: PmMessageItem[] = [];
+        for (const item of prevMessages) {
+          const k = this.msgDedupKey(item);
+          if (!seen.has(k)) {
+            seen.add(k);
+            merged.push(item);
+          }
+        }
+        for (const item of res.items) {
+          const k = this.msgDedupKey(item);
+          if (!seen.has(k)) {
+            seen.add(k);
+            merged.push(item);
+          }
+        }
+        this.syncMessageList(this.sortAscending(merged));
+        if (prevNextDate.length === 0) {
+          this.hasMore = res.hasMore && res.nextDate.length > 0;
+          this.nextDate = res.nextDate;
+        } else {
+          this.hasMore = prevHasMore;
+          this.nextDate = prevNextDate;
+        }
+      } else {
+        const sorted = this.sortAscending(res.items);
+        this.syncMessageList(sorted);
+        this.hasMore = res.hasMore && res.nextDate.length > 0;
+        this.nextDate = res.nextDate;
+      }
       AppStorage.setOrCreate(KEY_NOTICE_COUNT_DIRTY, true);
       AppStorage.setOrCreate(KEY_PM_LIST_DIRTY, true);
-      if (scrollToBottom && sorted.length > 0) {
+      if (scrollToBottom && this.messages.length > 0) {
         this.scrollToLatest();
       }
     } catch (error) {
@@ -269,6 +327,8 @@ export struct MessageChatPage {
       !this.pageVisible ||
       this.pollingInFlight ||
       this.loading ||
+      this.refreshing ||
+      this.deleting ||
       this.loadingOlder ||
       this.sending ||
       this.uploadingImage ||
@@ -290,11 +350,9 @@ export struct MessageChatPage {
       if (this.disappeared || this.loadGen !== genSnapshot) {
         return;
       }
-      const existingIds = new Set<string>();
+      const existingKeys = new Set<string>();
       for (const m of this.messages) {
-        if (m.id.length > 0) {
-          existingIds.add(m.id);
-        }
+        existingKeys.add(this.msgDedupKey(m));
       }
       let addedNew = 0;
       const merged: PmMessageItem[] = [];
@@ -302,12 +360,11 @@ export struct MessageChatPage {
         merged.push(m);
       }
       for (const incoming of res.items) {
-        if (incoming.id.length > 0 && existingIds.has(incoming.id)) {
+        const k = this.msgDedupKey(incoming);
+        if (existingKeys.has(k)) {
           continue;
         }
-        if (incoming.id.length > 0) {
-          existingIds.add(incoming.id);
-        }
+        existingKeys.add(k);
         merged.push(incoming);
         addedNew = addedNew + 1;
       }
@@ -315,7 +372,9 @@ export struct MessageChatPage {
         this.syncMessageList(this.sortAscending(merged));
         AppStorage.setOrCreate(KEY_NOTICE_COUNT_DIRTY, true);
         AppStorage.setOrCreate(KEY_PM_LIST_DIRTY, true);
-        this.scrollToLatest();
+        if (this.isNearBottom) {
+          this.scrollToLatest();
+        }
       }
     } catch (error) {
       // 静默轮询失败不打断聊天。
@@ -329,13 +388,14 @@ export struct MessageChatPage {
       return;
     }
     const genSnapshot = this.loadGen;
-    const prevFirstId = this.messages.length > 0 ? this.messages[0].id : '';
+    const prevFirstKey = this.messages.length > 0 ? this.msgDedupKey(this.messages[0]) : '';
     const prevCount = this.messages.length;
+    const prevNextDate = this.nextDate;
     this.loadingOlder = true;
     try {
       const res = await LkongApi.getInstance().getPmMessages(
         this.targetUid,
-        this.nextDate,
+        prevNextDate,
         () => !this.disappeared && this.loadGen === genSnapshot
       );
       if (this.disappeared || this.loadGen !== genSnapshot) {
@@ -344,25 +404,23 @@ export struct MessageChatPage {
       const seen = new Set<string>();
       const combined: PmMessageItem[] = [];
       for (const item of res.items) {
-        if (item.id.length > 0 && seen.has(item.id)) {
+        const k = this.msgDedupKey(item);
+        if (seen.has(k)) {
           continue;
         }
-        if (item.id.length > 0) {
-          seen.add(item.id);
-        }
+        seen.add(k);
         combined.push(item);
       }
       for (const item of this.messages) {
-        if (item.id.length > 0 && seen.has(item.id)) {
+        const k = this.msgDedupKey(item);
+        if (seen.has(k)) {
           continue;
         }
-        if (item.id.length > 0) {
-          seen.add(item.id);
-        }
+        seen.add(k);
         combined.push(item);
       }
       const sorted = this.sortAscending(combined);
-      const nextHasMore = res.hasMore && res.nextDate.length > 0;
+      const nextHasMore = res.hasMore && res.nextDate.length > 0 && res.nextDate !== prevNextDate;
       this.hasMore = nextHasMore;
       this.nextDate = res.nextDate;
       this.syncMessageList(sorted);
@@ -370,9 +428,9 @@ export struct MessageChatPage {
       const addedCount = sorted.length - prevCount;
       if (addedCount > 0) {
         let anchorIdx = addedCount;
-        if (prevFirstId.length > 0) {
+        if (prevFirstKey.length > 0) {
           for (let i = 0; i < sorted.length; i++) {
-            if (sorted[i].id === prevFirstId) {
+            if (this.msgDedupKey(sorted[i]) === prevFirstKey) {
               anchorIdx = i;
               break;
             }
@@ -427,6 +485,19 @@ export struct MessageChatPage {
     return !this.loading && !this.needLogin && this.errorMessage.length === 0 && this.targetUid > 0;
   }
 
+  private syncCaretLater(caret: number): void {
+    setTimeout(() => {
+      if (this.disappeared) {
+        return;
+      }
+      try {
+        this.inputController.caretPosition(caret);
+      } catch (error) {
+        // 忽略。
+      }
+    }, 16);
+  }
+
   private insertEmotionAtCaret(emotionId: number): void {
     const token = formatEmotionToken(emotionId);
     const rawStart = Math.max(0, Math.min(this.draftText.length, this.selectionStart));
@@ -439,11 +510,7 @@ export struct MessageChatPage {
     this.draftText = res.text;
     this.selectionStart = res.caret;
     this.selectionEnd = res.caret;
-    try {
-      this.inputController.caretPosition(res.caret);
-    } catch (error) {
-      // 忽略。
-    }
+    this.syncCaretLater(res.caret);
   }
 
   private backspaceDraftAtCaret(): void {
@@ -453,18 +520,17 @@ export struct MessageChatPage {
       this.draftText = this.draftText.slice(0, rawStart) + this.draftText.slice(rawEnd);
       this.selectionStart = rawStart;
       this.selectionEnd = rawStart;
+      this.syncCaretLater(rawStart);
       return;
     }
-    const pos = rawStart > 0 ? rawStart : this.draftText.length;
-    const res = removeTokenOrCharAt(this.draftText, pos);
+    if (rawStart <= 0) {
+      return;
+    }
+    const res = removeTokenOrCharAt(this.draftText, rawStart);
     this.draftText = res.text;
     this.selectionStart = res.caret;
     this.selectionEnd = res.caret;
-    try {
-      this.inputController.caretPosition(res.caret);
-    } catch (error) {
-      // 忽略。
-    }
+    this.syncCaretLater(res.caret);
   }
 
   private async sendText(): Promise<void> {
@@ -486,7 +552,7 @@ export struct MessageChatPage {
       if (this.myUid <= 0) {
         this.myUid = await this.resolveMyUid();
       }
-      const created = await LkongApi.getInstance().sendPmText(this.targetUid, trimmed);
+      const created = await LkongApi.getInstance().sendPmText(this.targetUid, buildPostContentJson(trimmed, []));
       if (this.disappeared) {
         return;
       }
@@ -598,6 +664,7 @@ export struct MessageChatPage {
         return;
       }
       if (ok) {
+        this.loadGen = this.loadGen + 1;
         const remaining: PmMessageItem[] = [];
         for (const item of this.messages) {
           if (item.id !== target.id) {
@@ -641,16 +708,21 @@ export struct MessageChatPage {
     AppNavigator.getInstance().push(Routes.USER_PROFILE, params);
   }
 
-  private openImageViewer(clickedUrl: string): void {
+  private openImageViewer(clickedMsgId: string, clickedBlockIdx: number, clickedUrl: string): void {
     const allImages: ThreadImageItem[] = [];
     let matchedIndex = -1;
+    let urlFallbackIndex = -1;
     for (const msg of this.messages) {
       const blocks = this.getParsedBlocks(msg);
       const senderLabel = this.isSelfMessage(msg) ? '我' : (this.targetName.length > 0 ? this.targetName : '对方');
-      for (const blk of blocks) {
+      for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+        const blk = blocks[bIdx];
         if (blk.kind === BlockKind.IMAGE && blk.imageUrl.length > 0) {
-          if (matchedIndex < 0 && blk.imageUrl === clickedUrl) {
+          if (matchedIndex < 0 && msg.id === clickedMsgId && bIdx === clickedBlockIdx) {
             matchedIndex = allImages.length;
+          }
+          if (urlFallbackIndex < 0 && blk.imageUrl === clickedUrl) {
+            urlFallbackIndex = allImages.length;
           }
           allImages.push({
             url: blk.imageUrl,
@@ -670,8 +742,9 @@ export struct MessageChatPage {
       });
       matchedIndex = 0;
     }
+    const finalIdx = matchedIndex >= 0 ? matchedIndex : (urlFallbackIndex >= 0 ? urlFallbackIndex : 0);
     this.viewerImages = allImages;
-    this.viewerIndex = matchedIndex >= 0 ? matchedIndex : 0;
+    this.viewerIndex = finalIdx;
     this.showImageViewer = true;
   }
 
@@ -687,15 +760,20 @@ export struct MessageChatPage {
     Column({ space: 6 }) {
       ForEach(this.getParsedBlocks(msg), (blk: PostBlock, bIdx: number) => {
         if (blk.kind === BlockKind.IMAGE && blk.imageUrl.length > 0) {
-          PostImage({
-            url: blk.imageUrl,
-            altText: blk.imageAlt,
-            initialWidth: blk.imageWidth,
-            initialHeight: blk.imageHeight,
-            onPreview: (url: string) => {
-              this.openImageViewer(url);
-            }
-          })
+          Column() {
+            PostImage({
+              url: blk.imageUrl,
+              altText: blk.imageAlt,
+              initialWidth: blk.imageWidth,
+              initialHeight: blk.imageHeight,
+              onPreview: (url: string) => {
+                this.openImageViewer(msg.id, bIdx, url);
+              }
+            })
+          }
+          .width('100%')
+          .constraintSize({ maxWidth: 210 })
+          .alignItems(HorizontalAlign.Start)
         } else {
           Text() {
             ForEach(blk.inlines, (inline: PostInline, iIdx: number) => {
@@ -924,13 +1002,17 @@ export struct MessageChatPage {
                     .width('100%')
                   }
                 }, (msg: PmMessageItem) =>
-                  `${this.isDark ? 'd' : 'l'}_pm_${msg.id}_${msg.uid}_${msg.dateline}`
+                  `${this.isDark ? 'd' : 'l'}_pm_${this.msgDedupKey(msg)}`
                 )
               }
               .width('100%')
               .height('100%')
               .padding({ left: 14, right: 14, top: 6, bottom: 12 })
               .scrollBar(BarState.Auto)
+              .onScrollIndex((_start: number, end: number) => {
+                const total = (this.hasMore ? 1 : 0) + this.messagesCount;
+                this.isNearBottom = total === 0 || end >= total - 2;
+              })
             }
             .layoutWeight(1)
             .onRefreshing(() => {
@@ -1034,42 +1116,51 @@ export struct MessageChatPage {
 
         if (this.deleteTarget !== null) {
           Column() {
-            Column({ space: 12 }) {
-              Text('删除私信')
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(getTheme(this.isDark).textPrimary)
-              Text('确认删除这条私信记录吗？')
-                .fontSize(13)
-                .fontColor(getTheme(this.isDark).textSecondary)
-              Row({ space: 10 }) {
-                Button('取消')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                  .fontColor(getTheme(this.isDark).textSecondary)
-                  .enabled(!this.deleting)
-                  .onClick(() => {
-                    if (!this.deleting) {
-                      this.deleteTarget = null;
-                    }
-                  })
-                Button(this.deleting ? '删除中...' : '确认删除')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).dangerBg)
-                  .fontColor(getTheme(this.isDark).dangerText)
-                  .enabled(!this.deleting)
-                  .onClick(() => {
-                    this.confirmDeleteMessage();
-                  })
+            Column() {
+              Scroll() {
+                Column({ space: 12 }) {
+                  Text('删除私信')
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(getTheme(this.isDark).textPrimary)
+                  Text('确认删除这条私信记录吗？')
+                    .fontSize(13)
+                    .fontColor(getTheme(this.isDark).textSecondary)
+                  Row({ space: 10 }) {
+                    Button('取消')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                      .enabled(!this.deleting)
+                      .onClick(() => {
+                        if (!this.deleting) {
+                          this.deleteTarget = null;
+                        }
+                      })
+                    Button(this.deleting ? '删除中...' : '确认删除')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).dangerBg)
+                      .fontColor(getTheme(this.isDark).dangerText)
+                      .enabled(!this.deleting)
+                      .onClick(() => {
+                        this.confirmDeleteMessage();
+                      })
+                  }
+                  .width('100%')
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
               }
               .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('84%')
-            .constraintSize({ maxWidth: 400 })
+            .constraintSize({ maxWidth: 400, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)

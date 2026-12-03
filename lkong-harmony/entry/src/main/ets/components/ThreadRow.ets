@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { ThreadTag } from '../model/Models';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
 
@@ -57,7 +58,7 @@ export struct ThreadRow {
           Text('精华')
             .fontSize(10)
             .fontColor(Color.White)
-            .backgroundColor('#FB8C00')
+            .backgroundColor('#E65100')
             .borderRadius(3)
             .padding({ left: 4, right: 4, top: 1, bottom: 1 })
         }
@@ -81,7 +82,7 @@ export struct ThreadRow {
       .alignItems(VerticalAlign.Top)
 
       if (this.tags.length > 0) {
-        Row({ space: 6 }) {
+        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(4) } }) {
           ForEach(this.tags.slice(0, 4), (tag: ThreadTag) => {
             Text(`#${tag.name}`)
               .fontSize(10)
@@ -90,7 +91,7 @@ export struct ThreadRow {
               .borderRadius(4)
               .padding({ left: 5, right: 5, top: 1, bottom: 1 })
               .maxLines(1)
-          }, (tag: ThreadTag) => `${this.isDark ? 'd' : 'l'}_t_${tag.id}_${tag.name}`)
+          }, (tag: ThreadTag, idx: number) => `${this.isDark ? 'd' : 'l'}_t_${idx}_${tag.id}_${tag.name}`)
         }
         .width('100%')
       }

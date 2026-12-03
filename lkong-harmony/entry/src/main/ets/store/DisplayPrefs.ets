@@ -26,6 +26,14 @@ export class DisplayPrefs {
   private fontSize: number = FontSizePreset.STANDARD;
   private themeMutatedInMemory: boolean = false;
   private fontMutatedInMemory: boolean = false;
+  private writeChain: Promise<void> = Promise.resolve();
+
+  private enqueueWrite(task: () => Promise<void>): Promise<void> {
+    const next = this.writeChain.then(task, task);
+    this.writeChain = next.catch(() => {
+    });
+    return next;
+  }
 
   private constructor() {
     this.syncAppStorage();
@@ -79,6 +87,34 @@ export class DisplayPrefs {
     if (loadedOk) {
       this.initialized = true;
     }
+    if (this.themeMutatedInMemory && this.prefs !== null) {
+      const targetTheme = this.themeMode;
+      await this.enqueueWrite(async () => {
+        if (this.prefs === null || this.themeMode !== targetTheme) {
+          return;
+        }
+        try {
+          await this.prefs.put(KEY_STORED_THEME, targetTheme);
+          await this.prefs.flush();
+        } catch (saveErr) {
+          // 忽略补写异常。
+        }
+      });
+    }
+    if (this.fontMutatedInMemory && this.prefs !== null) {
+      const targetFont = this.fontSize;
+      await this.enqueueWrite(async () => {
+        if (this.prefs === null || this.fontSize !== targetFont) {
+          return;
+        }
+        try {
+          await this.prefs.put(KEY_STORED_FONT_SIZE, targetFont);
+          await this.prefs.flush();
+        } catch (saveErr) {
+          // 忽略补写异常。
+        }
+      });
+    }
     this.applyColorMode(context);
     this.syncAppStorage();
   }
@@ -89,14 +125,17 @@ export class DisplayPrefs {
     this.applyColorMode(context);
     this.syncAppStorage();
 
-    if (this.prefs !== null) {
-      try {
-        await this.prefs.put(KEY_STORED_THEME, this.themeMode);
-        await this.prefs.flush();
-      } catch (error) {
-        // 内存中已生效，持久化失败不阻塞切换。
+    const targetTheme = this.themeMode;
+    await this.enqueueWrite(async () => {
+      if (this.prefs !== null && this.themeMode === targetTheme) {
+        try {
+          await this.prefs.put(KEY_STORED_THEME, targetTheme);
+          await this.prefs.flush();
+        } catch (error) {
+          // 内存中已生效，持久化失败不阻塞切换。
+        }
       }
-    }
+    });
   }
 
   async setFontSize(size: number): Promise<void> {
@@ -104,24 +143,25 @@ export class DisplayPrefs {
     this.fontSize = normalizeFontSize(size);
     this.syncAppStorage();
 
-    if (this.prefs !== null) {
-      try {
-        await this.prefs.put(KEY_STORED_FONT_SIZE, this.fontSize);
-        await this.prefs.flush();
-      } catch (error) {
-        // 内存中已生效，持久化失败不阻塞切换。
+    const targetFont = this.fontSize;
+    await this.enqueueWrite(async () => {
+      if (this.prefs !== null && this.fontSize === targetFont) {
+        try {
+          await this.prefs.put(KEY_STORED_FONT_SIZE, targetFont);
+          await this.prefs.flush();
+        } catch (error) {
+          // 内存中已生效，持久化失败不阻塞切换。
+        }
       }
-    }
+    });
   }
 
   onSystemColorModeChanged(colorMode: ConfigurationConstant.ColorMode | undefined): void {
-    if (colorMode === undefined) {
+    if (colorMode === undefined || this.themeMode !== ThemeMode.SYSTEM) {
       return;
     }
     this.systemIsDark = colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
-    if (this.themeMode === ThemeMode.SYSTEM) {
-      this.syncAppStorage();
-    }
+    this.syncAppStorage();
   }
 
   getThemeMode(): string {

@@ -31,6 +31,14 @@ export class CookieStore {
   private cookie: string = '';
   private cookieMutatedInMemory: boolean = false;
   private assetAvailable: boolean = true;
+  private writeChain: Promise<void> = Promise.resolve();
+
+  private enqueueWrite(task: () => Promise<void>): Promise<void> {
+    const next = this.writeChain.then(task, task);
+    this.writeChain = next.catch(() => {
+    });
+    return next;
+  }
 
   static getInstance(): CookieStore {
     return CookieStore.instance;
@@ -106,6 +114,39 @@ export class CookieStore {
     if (prefsReady || this.assetAvailable) {
       this.initialized = true;
     }
+
+    if (this.cookieMutatedInMemory) {
+      const pending = this.cookie;
+      await this.enqueueWrite(async () => {
+        if (this.cookie !== pending) {
+          return;
+        }
+        if (pending.length === 0) {
+          await this.removeFromAsset();
+          if (this.prefs !== null) {
+            try {
+              await this.prefs.put(KEY_COOKIE, '');
+              await this.prefs.flush();
+            } catch (cleanErr) {
+              // 忽略初始化前清空异常。
+            }
+          }
+          return;
+        }
+        let savedToAsset = false;
+        if (this.assetAvailable) {
+          savedToAsset = await this.writeToAsset(pending);
+        }
+        if (this.prefs !== null) {
+          try {
+            await this.prefs.put(KEY_COOKIE, savedToAsset ? '' : pending);
+            await this.prefs.flush();
+          } catch (saveErr) {
+            // 忽略初始化前补写异常。
+          }
+        }
+      });
+    }
   }
 
   getCookie(): string {
@@ -124,36 +165,43 @@ export class CookieStore {
       return;
     }
 
-    let savedToAsset = false;
-    if (this.assetAvailable) {
-      savedToAsset = await this.writeToAsset(this.cookie);
-    }
-
-    if (this.prefs !== null) {
-      try {
-        // 已写入 AssetStoreKit 时清空明文 Preferences；否则回退至 Preferences
-        await this.prefs.put(KEY_COOKIE, savedToAsset ? '' : this.cookie);
-        await this.prefs.flush();
-      } catch (error) {
-        // 内存中的登录态仍可用于本次会话，持久化失败不阻塞浏览。
+    const target = this.cookie;
+    await this.enqueueWrite(async () => {
+      if (this.cookie !== target) {
+        return;
       }
-    }
+      let savedToAsset = false;
+      if (this.assetAvailable) {
+        savedToAsset = await this.writeToAsset(target);
+      }
+
+      if (this.prefs !== null) {
+        try {
+          // 已写入 AssetStoreKit 时清空明文 Preferences；否则回退至 Preferences
+          await this.prefs.put(KEY_COOKIE, savedToAsset ? '' : target);
+          await this.prefs.flush();
+        } catch (error) {
+          // 内存中的登录态仍可用于本次会话，持久化失败不阻塞浏览。
+        }
+      }
+    });
   }
 
   async clearCookie(): Promise<void> {
     this.cookieMutatedInMemory = true;
     this.cookie = '';
-    if (this.assetAvailable) {
+    await this.enqueueWrite(async () => {
+      // 无条件清理 AssetStore，避免写入异常降级后旧账号密钥残留并在冷启动时恢复
       await this.removeFromAsset();
-    }
-    if (this.prefs !== null) {
-      try {
-        await this.prefs.put(KEY_COOKIE, '');
-        await this.prefs.flush();
-      } catch (error) {
-        // 内存中已清除，持久化失败不阻塞用户操作。
+      if (this.prefs !== null) {
+        try {
+          await this.prefs.put(KEY_COOKIE, '');
+          await this.prefs.flush();
+        } catch (error) {
+          // 内存中已清除，持久化失败不阻塞用户操作。
+        }
       }
-    }
+    });
   }
 
   maskSummary(): string {
@@ -198,7 +246,12 @@ export class CookieStore {
       await asset.add(attr);
       return true;
     } catch (error) {
-      this.assetAvailable = false;
+      const errObj = error as Record<string, Object>;
+      const code = typeof errObj['code'] === 'number' ? (errObj['code'] as number) : 0;
+      if (code === 24000001 || code === 24000017 || code === 201) {
+        this.assetAvailable = false;
+      }
+      await this.removeFromAsset();
       return false;
     }
   }

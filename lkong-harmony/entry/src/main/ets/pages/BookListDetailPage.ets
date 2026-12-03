@@ -9,6 +9,7 @@ import { CookieStore } from '../store/CookieStore';
 import { DisplayPrefs } from '../store/DisplayPrefs';
 import { PaginationBar } from '../components/PaginationBar';
 import { StateView } from '../components/StateView';
+import { KEY_BOOK_DATA_DIRTY, KEY_SESSION_EPOCH } from '../utils/AppConfig';
 import {
   AppNavigator,
   BookDetailRouteParams,
@@ -21,7 +22,17 @@ import { safeAvatarInitial } from '../utils/AvatarUtils';
 import { renderPostSummary } from '../utils/ContentUtils';
 import { formatWordCount } from '../utils/TimeUtils';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
-import { getHostContext, showToast } from '../utils/UiUtils';
+import { formatBookAvgScore, getHostContext, showToast } from '../utils/UiUtils';
+
+interface BookListSortPill {
+  value: string;
+  label: string;
+}
+
+const BOOK_LIST_DETAIL_SORTS: BookListSortPill[] = [
+  { value: 'ADDED_DESC', label: '默认收录' },
+  { value: 'RATING_DESC', label: '按评分排序' }
+];
 
 /**
  * 书单详情页：展示书单简介、作者、收藏状态与一键收藏/取消收藏，分页浏览收录书籍与单主点评。
@@ -32,6 +43,7 @@ export struct BookListDetailPage {
   @State fallbackTitle: string = '';
   @State bookList: BookListSummary | null = null;
   @State books: BookListBookItem[] = [];
+  @State sort: string = 'ADDED_DESC';
   @State page: number = 1;
   @State hasMore: boolean = false;
   @State loading: boolean = true;
@@ -39,16 +51,40 @@ export struct BookListDetailPage {
   @State errorMessage: string = '';
   @State needLogin: boolean = false;
   @State togglingFav: boolean = false;
+  @State coverFailed: boolean = false;
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
+  @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChange') sessionEpoch: number = 0;
+  @StorageProp(KEY_BOOK_DATA_DIRTY) @Watch('onBookDataDirtyChange') bookDataDirty: boolean = false;
 
+  private listScroller: Scroller = new Scroller();
   private readyHandled: boolean = false;
   private bootstrapped: boolean = false;
   private disappeared: boolean = false;
   private requestSeq: number = 0;
+  private selfDirtyBump: boolean = false;
 
   aboutToDisappear(): void {
     this.disappeared = true;
+  }
+
+  onSessionEpochChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    this.loadDetail(1, false);
+  }
+
+  onBookDataDirtyChange(): void {
+    if (!this.bootstrapped || this.disappeared || !this.bookDataDirty) {
+      return;
+    }
+    if (this.selfDirtyBump) {
+      this.selfDirtyBump = false;
+      return;
+    }
+    AppStorage.setOrCreate(KEY_BOOK_DATA_DIRTY, false);
+    this.loadDetail(this.page, true);
   }
 
   private async bootstrap(): Promise<void> {
@@ -80,14 +116,18 @@ export struct BookListDetailPage {
 
     const shouldContinue = (): boolean => !this.disappeared && this.requestSeq === seq;
     try {
-      const data = await LkongApi.getInstance().getBookListDetail(this.listId, safePage, 'ADDED_DESC', shouldContinue);
+      const data = await LkongApi.getInstance().getBookListDetail(this.listId, safePage, this.sort, shouldContinue);
       if (!shouldContinue()) {
         return;
       }
       this.page = safePage;
       this.bookList = data.bookList;
+      this.coverFailed = false;
       this.books = data.books;
       this.hasMore = data.hasMore;
+      if (!fromPull) {
+        this.listScroller.scrollToIndex(0, false);
+      }
     } catch (error) {
       if (!shouldContinue()) {
         return;
@@ -140,8 +180,11 @@ export struct BookListDetailPage {
           lastActiveAt: cur.lastActiveAt,
           authorName: cur.authorName,
           authorAvatarUrl: cur.authorAvatarUrl,
+          coverUrl: cur.coverUrl,
           isFavorited: nextFav
         };
+        this.selfDirtyBump = true;
+        AppStorage.setOrCreate(KEY_BOOK_DATA_DIRTY, true);
         showToast(this.getUIContext(), nextFav ? '已收藏书单' : '已取消收藏书单');
       } else {
         showToast(this.getUIContext(), '操作未生效，请重试');
@@ -150,7 +193,12 @@ export struct BookListDetailPage {
       if (this.disappeared) {
         return;
       }
-      showToast(this.getUIContext(), error instanceof ApiError ? error.message : '操作失败，请重试');
+      if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        showToast(this.getUIContext(), error.message);
+        AppNavigator.getInstance().push(Routes.LOGIN);
+      } else {
+        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '操作失败，请重试');
+      }
     } finally {
       if (!this.disappeared) {
         this.togglingFav = false;
@@ -255,33 +303,86 @@ export struct BookListDetailPage {
           .justifyContent(FlexAlign.Center)
         } else {
           Refresh({ refreshing: $$this.refreshing }) {
-            List({ space: 10 }) {
+            List({ space: 10, scroller: this.listScroller }) {
               if (this.bookList !== null) {
                 ListItem() {
-                  Column({ space: 8 }) {
-                    Row({ space: 8 }) {
-                      Text(this.displayTitle())
-                        .fontSize(17)
-                        .fontWeight(FontWeight.Bold)
-                        .fontColor(getTheme(this.isDark).textPrimary)
-                        .layoutWeight(1)
-                      Button(
-                        this.togglingFav
-                          ? '处理中'
-                          : (this.bookList.isFavorited ? '已收藏' : '+ 收藏')
-                      )
-                        .fontSize(12)
-                        .height(30)
-                        .backgroundColor(
-                          this.bookList.isFavorited ? getTheme(this.isDark).surfaceMuted : getTheme(this.isDark).accentSolid
-                        )
-                        .fontColor(this.bookList.isFavorited ? getTheme(this.isDark).textPrimary : Color.White)
-                        .enabled(!this.togglingFav)
-                        .onClick(() => {
-                          this.toggleFavorite();
-                        })
+                  Column({ space: 10 }) {
+                    Row({ space: 12 }) {
+                      if (this.bookList.coverUrl.length > 0 && !this.coverFailed) {
+                        Image(this.bookList.coverUrl)
+                          .width(56)
+                          .height(74)
+                          .borderRadius(6)
+                          .objectFit(ImageFit.Cover)
+                          .onError(() => {
+                            this.coverFailed = true;
+                          })
+                      } else {
+                        Column() {
+                          Text(safeAvatarInitial(this.displayTitle()))
+                            .fontSize(20)
+                            .fontWeight(FontWeight.Bold)
+                            .fontColor(getTheme(this.isDark).accent)
+                        }
+                        .width(56)
+                        .height(74)
+                        .borderRadius(6)
+                        .backgroundColor(getTheme(this.isDark).accentBg)
+                        .justifyContent(FlexAlign.Center)
+                      }
+
+                      Column({ space: 6 }) {
+                        Row({ space: 8 }) {
+                          Text(this.displayTitle())
+                            .fontSize(17)
+                            .fontWeight(FontWeight.Bold)
+                            .fontColor(getTheme(this.isDark).textPrimary)
+                            .layoutWeight(1)
+                            .maxLines(2)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          Button(
+                            this.togglingFav
+                              ? '处理中'
+                              : (this.bookList.isFavorited ? '已收藏' : '+ 收藏')
+                          )
+                            .fontSize(12)
+                            .height(30)
+                            .backgroundColor(
+                              this.bookList.isFavorited ? getTheme(this.isDark).surfaceMuted : getTheme(this.isDark).accentSolid
+                            )
+                            .fontColor(this.bookList.isFavorited ? getTheme(this.isDark).textPrimary : Color.White)
+                            .enabled(!this.togglingFav)
+                            .onClick(() => {
+                              this.toggleFavorite();
+                            })
+                        }
+                        .width('100%')
+
+                        Row({ space: 10 }) {
+                          if (this.bookList.authorName.length > 0) {
+                            Text(`单主：${this.bookList.authorName}`)
+                              .fontSize(12)
+                              .fontColor(this.bookList.uid > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary)
+                              .onClick(() => {
+                                if (this.bookList !== null) {
+                                  this.openUserProfile(this.bookList.uid, this.bookList.authorName);
+                                }
+                              })
+                          }
+                          Text(`${this.bookList.bookCount} 本`)
+                            .fontSize(12)
+                            .fontColor(getTheme(this.isDark).textMuted)
+                          Text(`收藏 ${this.bookList.favoritedCount}`)
+                            .fontSize(12)
+                            .fontColor(getTheme(this.isDark).textMuted)
+                        }
+                        .width('100%')
+                      }
+                      .layoutWeight(1)
+                      .alignItems(HorizontalAlign.Start)
                     }
                     .width('100%')
+                    .alignItems(VerticalAlign.Top)
 
                     if (this.bookList.description.length > 0) {
                       Text(this.bookList.description)
@@ -290,23 +391,26 @@ export struct BookListDetailPage {
                         .fontColor(getTheme(this.isDark).textSecondary)
                     }
 
-                    Row({ space: 10 }) {
-                      if (this.bookList.authorName.length > 0) {
-                        Text(`单主：${this.bookList.authorName}`)
-                          .fontSize(12)
-                          .fontColor(this.bookList.uid > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary)
+                    Row({ space: 8 }) {
+                      Text('排序：')
+                        .fontSize(12)
+                        .fontColor(getTheme(this.isDark).textMuted)
+                      ForEach(BOOK_LIST_DETAIL_SORTS, (pill: BookListSortPill) => {
+                        Button(pill.label)
+                          .fontSize(11)
+                          .height(26)
+                          .padding({ left: 10, right: 10 })
+                          .backgroundColor(
+                            this.sort === pill.value ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
+                          )
+                          .fontColor(this.sort === pill.value ? Color.White : getTheme(this.isDark).textSecondary)
                           .onClick(() => {
-                            if (this.bookList !== null) {
-                              this.openUserProfile(this.bookList.uid, this.bookList.authorName);
+                            if (this.sort !== pill.value) {
+                              this.sort = pill.value;
+                              this.loadDetail(1, false);
                             }
                           })
-                      }
-                      Text(`${this.bookList.bookCount} 本`)
-                        .fontSize(12)
-                        .fontColor(getTheme(this.isDark).textMuted)
-                      Text(`收藏 ${this.bookList.favoritedCount}`)
-                        .fontSize(12)
-                        .fontColor(getTheme(this.isDark).textMuted)
+                      }, (pill: BookListSortPill) => `${this.isDark ? 'd' : 'l'}_bls_${pill.value}_${this.sort}`)
                     }
                     .width('100%')
                   }
@@ -353,7 +457,7 @@ export struct BookListDetailPage {
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
                           if (entry.book.score > 0) {
-                            Text(`${(entry.book.score / 10).toFixed(1)} 分`)
+                            Text(formatBookAvgScore(entry.book.score))
                               .fontSize(11)
                               .fontWeight(FontWeight.Bold)
                               .fontColor(getTheme(this.isDark).accent)
@@ -428,7 +532,7 @@ export struct BookListDetailPage {
                     this.openBookDetail(entry.bid, entry.book.title);
                   })
                 }
-              }, (entry: BookListBookItem) => `${this.isDark ? 'd' : 'l'}_blb_${this.page}_${entry.bid}`)
+              }, (entry: BookListBookItem) => `${this.isDark ? 'd' : 'l'}_blb_${this.sort}_${this.page}_${entry.bid}`)
             }
             .width('100%')
             .height('100%')
@@ -478,6 +582,8 @@ export struct BookListDetailPage {
       }
       if (this.needLogin && CookieStore.getInstance().hasCookie()) {
         this.loadDetail(this.page, false);
+      } else if (this.bookDataDirty) {
+        this.onBookDataDirtyChange();
       }
     })
   }

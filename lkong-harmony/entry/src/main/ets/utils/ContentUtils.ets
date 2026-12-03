@@ -26,6 +26,34 @@ function emptyJsonAttempt(): JsonParseAttempt {
   return res;
 }
 
+function hasEditorNodeKeys(rec: Record<string, Object>): boolean {
+  return (
+    rec['type'] !== undefined ||
+    rec['children'] !== undefined ||
+    rec['content'] !== undefined ||
+    rec['text'] !== undefined ||
+    rec['note'] !== undefined
+  );
+}
+
+function isLikelyEditorJson(parsed: Object): boolean {
+  if (Array.isArray(parsed)) {
+    const arr = parsed as Object[];
+    if (arr.length === 0) {
+      return true;
+    }
+    const first = arr[0];
+    if (first !== null && first !== undefined && typeof first === 'object' && !Array.isArray(first)) {
+      return hasEditorNodeKeys(asRecord(first));
+    }
+    return false;
+  }
+  if (typeof parsed === 'object' && parsed !== null) {
+    return hasEditorNodeKeys(asRecord(parsed));
+  }
+  return false;
+}
+
 function tryParseEditorJson(raw: string): JsonParseAttempt {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
@@ -46,7 +74,7 @@ function tryParseEditorJson(raw: string): JsonParseAttempt {
         return emptyJsonAttempt();
       }
     }
-    if (parsed !== null && parsed !== undefined && typeof parsed === 'object') {
+    if (parsed !== null && parsed !== undefined && typeof parsed === 'object' && isLikelyEditorJson(parsed)) {
       const res: JsonParseAttempt = { ok: true, value: parsed };
       return res;
     }
@@ -392,6 +420,59 @@ export function parsePostBlocks(raw: string): PostBlock[] {
   return parseHtmlToBlocks(raw);
 }
 
+function isStandaloneImageUrl(text: string): boolean {
+  if (text.includes('\n') || /\s/.test(text)) {
+    return false;
+  }
+  const lower = text.toLowerCase();
+  if (lower.startsWith('/images/') || lower.startsWith('https://images.lkong.com/images/') ||
+    lower.startsWith('http://images.lkong.com/images/')) {
+    return true;
+  }
+  return /^https?:\/\/.+\.(?:jpg|jpeg|png|gif|webp|bmp)(?:[?#].*)?$/i.test(text);
+}
+
+/**
+ * 私信专用的块级解析入口：除标准 Slate JSON 与 HTML 外，兼容 sendImageMessage / 历史消息可能出现的
+ * 纯 imageKey 对象、相对路径 `/images/...`、裸图片 URL 与纯文本 `[emN]` 表情占位。
+ */
+export function parsePmMessageBlocks(raw: string): PostBlock[] {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return [createTextParagraph('（无内容）')];
+  }
+  if (isStandaloneImageUrl(trimmed)) {
+    const resolved = normalizeHttpUrl(trimmed);
+    if (resolved.length > 0) {
+      const imgBlk = createEmptyBlock(BlockKind.IMAGE);
+      imgBlk.imageUrl = resolved;
+      return [imgBlk];
+    }
+  }
+  if (trimmed.startsWith('{')) {
+    try {
+      const rawObj = JSON.parse(trimmed) as Object;
+      if (rawObj !== null && rawObj !== undefined && typeof rawObj === 'object' && !Array.isArray(rawObj)) {
+        const rec = asRecord(rawObj);
+        const type = pickString(rec, ['type']);
+        if (type.length === 0 && (rec['imageKey'] !== undefined || rec['url'] !== undefined || rec['src'] !== undefined)) {
+          const url = resolveImageUrl(rec, asRecord(rec['attrs']));
+          if (url.length > 0) {
+            const imgBlk = createEmptyBlock(BlockKind.IMAGE);
+            imgBlk.imageUrl = url;
+            imgBlk.imageWidth = pickNumber(rec, ['width']);
+            imgBlk.imageHeight = pickNumber(rec, ['height']);
+            return [imgBlk];
+          }
+        }
+      }
+    } catch (e) {
+      // 忽略，走常规解析。
+    }
+  }
+  return parsePostBlocks(raw);
+}
+
 export function extractImagesFromContent(
   contentHtml: string,
   floorLabel: string,
@@ -585,15 +666,21 @@ function normalizeHttpUrl(rawUrl: string): string {
   if (trimmed.startsWith('//')) {
     return `https:${trimmed}`;
   }
-  if (trimmed.startsWith('https://')) {
-    return trimmed;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('https://')) {
+    return 'https://' + trimmed.substring(8);
   }
-  if (trimmed.startsWith('http://')) {
-    const lower = trimmed.toLowerCase();
+  if (lower.startsWith('http://')) {
     if (lower.startsWith('http://images.lkong.com/') || lower.startsWith('http://image.lkong.com/')) {
       return 'https://' + trimmed.substring(7);
     }
-    return trimmed;
+    return 'http://' + trimmed.substring(7);
+  }
+  if (lower.startsWith('/images/')) {
+    return `https://images.lkong.com${trimmed}`;
+  }
+  if (trimmed.startsWith('/')) {
+    return `https://www.lkong.com${trimmed}`;
   }
   return '';
 }
@@ -618,7 +705,7 @@ function resolveEmotionUrl(node: Record<string, Object>, attrs: Record<string, O
   if (id.length === 0) {
     id = pickString(attrs, ['id']);
   }
-  if (id.length > 0) {
+  if (/^\d+$/.test(id)) {
     return `${AppConfig.EMOTION_BASE_URL}${id}.gif`;
   }
   let url = pickString(node, ['url', 'src']);
@@ -942,18 +1029,6 @@ function parseHtmlToBlocks(html: string): PostBlock[] {
       const linkAttrs = match[2] !== undefined ? match[2] : '';
       const linkInner = match[3] !== undefined ? match[3] : '';
       const href = normalizeHttpUrl(extractHtmlAttr(linkAttrs, 'href'));
-
-      // 若 <a> 内部嵌套了 <img>，优先提取图片节点避免丢图
-      const innerImgRegex = /<img\b([^>]*)>/gi;
-      let innerImgMatch: RegExpExecArray | null = innerImgRegex.exec(linkInner);
-      let hadImg = false;
-      while (innerImgMatch !== null) {
-        hadImg = true;
-        appendHtmlImageTag(innerImgMatch[1], blocks, pending);
-        innerImgMatch = innerImgRegex.exec(linkInner);
-      }
-
-      const label = stripHtmlPreserveWhitespace(linkInner).trim();
       const linkStyle: InlineStyle = {
         href: href,
         bold: false,
@@ -962,9 +1037,31 @@ function parseHtmlToBlocks(html: string): PostBlock[] {
         strike: false,
         code: false
       };
-      if (label.length > 0) {
-        appendTextInline(pending, label, linkStyle);
-      } else if (!hadImg && href.length > 0) {
+
+      // 按顺序拆分 <a> 内的文本与嵌套 <img>，保持图文原有先后顺序
+      const innerImgRegex = /<img\b([^>]*)>/gi;
+      let innerImgMatch: RegExpExecArray | null = innerImgRegex.exec(linkInner);
+      let innerLastIndex = 0;
+      let hadContent = false;
+      while (innerImgMatch !== null) {
+        const beforeText = stripHtmlPreserveWhitespace(linkInner.slice(innerLastIndex, innerImgMatch.index));
+        if (beforeText.length > 0 && beforeText.trim().length > 0) {
+          hadContent = true;
+          appendPlainTextWithEmotions(pending, beforeText, linkStyle);
+        }
+        hadContent = true;
+        appendHtmlImageTag(innerImgMatch[1], blocks, pending);
+        innerLastIndex = innerImgMatch.index + innerImgMatch[0].length;
+        innerImgMatch = innerImgRegex.exec(linkInner);
+      }
+      if (innerLastIndex < linkInner.length) {
+        const tailText = stripHtmlPreserveWhitespace(linkInner.slice(innerLastIndex));
+        if (tailText.length > 0 && tailText.trim().length > 0) {
+          hadContent = true;
+          appendPlainTextWithEmotions(pending, tailText, linkStyle);
+        }
+      }
+      if (!hadContent && href.length > 0) {
         appendTextInline(pending, href, linkStyle);
       }
     }
@@ -984,6 +1081,31 @@ function parseHtmlToBlocks(html: string): PostBlock[] {
   return blocks;
 }
 
+function appendPlainTextWithEmotions(pending: PostInline[], text: string, style: InlineStyle): void {
+  if (text.length === 0) {
+    return;
+  }
+  if (style.href.length > 0 || !text.includes('[em')) {
+    appendTextInline(pending, text, style);
+    return;
+  }
+  const regex = /\[em(\d+)\]/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null = regex.exec(text);
+  while (match !== null) {
+    if (match.index > lastIndex) {
+      appendTextInline(pending, text.slice(lastIndex, match.index), style);
+    }
+    const id = match[1];
+    appendEmotionInline(pending, `${AppConfig.EMOTION_BASE_URL}${id}.gif`, match[0]);
+    lastIndex = match.index + match[0].length;
+    match = regex.exec(text);
+  }
+  if (lastIndex < text.length) {
+    appendTextInline(pending, text.slice(lastIndex), style);
+  }
+}
+
 function appendHtmlTextChunk(chunk: string, blocks: PostBlock[], pending: PostInline[]): void {
   if (chunk.length === 0) {
     return;
@@ -998,14 +1120,14 @@ function appendHtmlTextChunk(chunk: string, blocks: PostBlock[], pending: PostIn
   }
   const baseStyle = emptyStyle();
   if (!plain.includes('\n')) {
-    appendTextInline(pending, plain, baseStyle);
+    appendPlainTextWithEmotions(pending, plain, baseStyle);
     return;
   }
   const parts = plain.split('\n');
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
     if (part.trim().length > 0) {
-      appendTextInline(pending, part, baseStyle);
+      appendPlainTextWithEmotions(pending, part, baseStyle);
     }
     if (i < parts.length - 1) {
       flushInlines(blocks, pending, BlockKind.PARAGRAPH);

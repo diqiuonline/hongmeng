@@ -11,6 +11,7 @@ export interface GraphqlResult {
 
 export interface GraphqlRequestOptions {
   skipAuthCookie?: boolean;
+  overrideCookie?: string;
   shouldContinue?: () => boolean;
 }
 
@@ -47,10 +48,13 @@ export class GraphqlClient {
     requireAuth: boolean,
     options?: GraphqlRequestOptions
   ): Promise<GraphqlResult> {
-    if (requireAuth && !CookieStore.getInstance().hasCookie()) {
+    const overrideCookie = options !== undefined ? options.overrideCookie : undefined;
+    const hasOverride = overrideCookie !== undefined && overrideCookie.length > 0;
+    if (requireAuth && !hasOverride && !CookieStore.getInstance().hasCookie()) {
       throw new ApiError(ErrorKind.AUTH, '请先登录。');
     }
 
+    const cookieBefore = hasOverride ? '' : CookieStore.getInstance().getCookie();
     const requestBody: GraphqlRequestBody = {
       operationName: operationName,
       variables: variables,
@@ -60,6 +64,7 @@ export class GraphqlClient {
 
     const postOptions: HttpPostOptions = {
       skipAuthCookie: options !== undefined ? options.skipAuthCookie : false,
+      overrideCookie: overrideCookie,
       shouldContinue: options !== undefined ? options.shouldContinue : undefined
     };
     const response: HttpJsonResponse = await HttpClient.getInstance().postJson(
@@ -68,12 +73,12 @@ export class GraphqlClient {
       postOptions
     );
 
-    // 响应头若返回了刷新后的 EGG_SESS（非登录接口滑动续期），自动持久化避免活跃期间掉登录
+    // 响应头若返回了刷新后的 EGG_SESS（非登录且非临时探测请求滑动续期），校验发送前会话快照防换号串号
     const skipCookie = options !== undefined && options.skipAuthCookie === true;
-    if (!skipCookie && response.cookies.length > 0 && CookieStore.getInstance().hasCookie()) {
+    if (!skipCookie && !hasOverride && response.cookies.length > 0 && cookieBefore.length > 0) {
       const refreshedEgg = extractEggSession(response.cookies);
       const currentCookie = CookieStore.getInstance().getCookie();
-      if (refreshedEgg.length > 0 && refreshedEgg !== currentCookie) {
+      if (refreshedEgg.length > 0 && currentCookie === cookieBefore && refreshedEgg !== currentCookie) {
         CookieStore.getInstance().setCookie(refreshedEgg).catch(() => {
         });
       }
@@ -87,6 +92,12 @@ export class GraphqlClient {
         throw new Error('non-object json');
       }
     } catch (error) {
+      if (response.statusCode === 401) {
+        if (!skipCookie && !hasOverride) {
+          this.onAuthExpiredCallback();
+        }
+        throw new ApiError(ErrorKind.AUTH, '登录态已失效，请重新登录。', response.statusCode);
+      }
       if (response.statusCode !== 200) {
         throw new ApiError(
           ErrorKind.HTTP,
@@ -102,7 +113,7 @@ export class GraphqlClient {
       const first = asRecord(errors[0]);
       const message = pickString(first, ['message']);
       if (isAuthRequiredError(message, skipCookie)) {
-        if (!skipCookie) {
+        if (!skipCookie && !hasOverride) {
           this.onAuthExpiredCallback();
         }
         throw new ApiError(
@@ -143,7 +154,8 @@ function isAuthRequiredError(message: string, isLoginRequest: boolean): boolean 
     message.includes('重新登录') ||
     message.includes('登录态') ||
     normalized.includes('not login') ||
-    normalized.includes('unauthenticated')
+    normalized.includes('unauthenticated') ||
+    normalized.includes('unauthorized')
   ) {
     return true;
   }

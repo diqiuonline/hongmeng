@@ -4,6 +4,7 @@
 
 export interface ImageFormatSpec {
   ext: string;
+  rawExt: string;
   fileName: string;
   contentType: string;
   isGif: boolean;
@@ -23,6 +24,7 @@ export function detectImageFormat(buffer: ArrayBuffer, pathOrUrl: string): Image
   ) {
     return {
       ext: 'gif',
+      rawExt: 'gif',
       fileName: 'upload.gif',
       contentType: 'image/gif',
       isGif: true,
@@ -40,6 +42,7 @@ export function detectImageFormat(buffer: ArrayBuffer, pathOrUrl: string): Image
   ) {
     return {
       ext: 'png',
+      rawExt: 'png',
       fileName: 'upload.png',
       contentType: 'image/png',
       isGif: false,
@@ -61,6 +64,7 @@ export function detectImageFormat(buffer: ArrayBuffer, pathOrUrl: string): Image
   ) {
     return {
       ext: 'webp',
+      rawExt: 'webp',
       fileName: 'upload.webp',
       contentType: 'image/webp',
       isGif: false,
@@ -87,8 +91,15 @@ export function detectImageFormat(buffer: ArrayBuffer, pathOrUrl: string): Image
       brand === 'heif' ||
       brand === 'avif'
     ) {
+      let rawExt = 'heif';
+      if (brand === 'avif') {
+        rawExt = 'avif';
+      } else if (brand === 'heic' || brand === 'heix' || brand === 'hevc' || brand === 'hevx') {
+        rawExt = 'heic';
+      }
       return {
         ext: 'jpg',
+        rawExt: rawExt,
         fileName: 'upload.jpg',
         contentType: 'image/jpeg',
         isGif: false,
@@ -101,6 +112,7 @@ export function detectImageFormat(buffer: ArrayBuffer, pathOrUrl: string): Image
   if (bytes.length >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) {
     return {
       ext: 'jpg',
+      rawExt: 'jpg',
       fileName: 'upload.jpg',
       contentType: 'image/jpeg',
       isGif: false,
@@ -110,16 +122,33 @@ export function detectImageFormat(buffer: ArrayBuffer, pathOrUrl: string): Image
 
   const lower = pathOrUrl.toLowerCase().split('?')[0];
   if (lower.endsWith('.gif')) {
-    return { ext: 'gif', fileName: 'upload.gif', contentType: 'image/gif', isGif: true, isHeif: false };
+    return { ext: 'gif', rawExt: 'gif', fileName: 'upload.gif', contentType: 'image/gif', isGif: true, isHeif: false };
   }
   if (lower.endsWith('.png')) {
-    return { ext: 'png', fileName: 'upload.png', contentType: 'image/png', isGif: false, isHeif: false };
+    return { ext: 'png', rawExt: 'png', fileName: 'upload.png', contentType: 'image/png', isGif: false, isHeif: false };
   }
   if (lower.endsWith('.webp')) {
-    return { ext: 'webp', fileName: 'upload.webp', contentType: 'image/webp', isGif: false, isHeif: false };
+    return {
+      ext: 'webp',
+      rawExt: 'webp',
+      fileName: 'upload.webp',
+      contentType: 'image/webp',
+      isGif: false,
+      isHeif: false
+    };
+  }
+  if (lower.endsWith('.avif')) {
+    return { ext: 'jpg', rawExt: 'avif', fileName: 'upload.jpg', contentType: 'image/jpeg', isGif: false, isHeif: true };
   }
   if (lower.endsWith('.heic') || lower.endsWith('.heif')) {
-    return { ext: 'jpg', fileName: 'upload.jpg', contentType: 'image/jpeg', isGif: false, isHeif: true };
+    return {
+      ext: 'jpg',
+      rawExt: lower.endsWith('.heic') ? 'heic' : 'heif',
+      fileName: 'upload.jpg',
+      contentType: 'image/jpeg',
+      isGif: false,
+      isHeif: true
+    };
   }
-  return { ext: 'jpg', fileName: 'upload.jpg', contentType: 'image/jpeg', isGif: false, isHeif: false };
+  return { ext: 'jpg', rawExt: 'jpg', fileName: 'upload.jpg', contentType: 'image/jpeg', isGif: false, isHeif: false };
 }

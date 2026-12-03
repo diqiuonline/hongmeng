@@ -57,7 +57,7 @@ const LIGHT_THEME: ThemePalette = {
   surfaceMuted: '#F2F4F7',
   textPrimary: '#222222',
   textSecondary: '#666666',
-  textMuted: '#999999',
+  textMuted: '#6E737B',
   accent: '#1A73E8',
   accentSolid: '#1A73E8',
   accentBg: '#E8F0FE',
@@ -107,7 +107,7 @@ const DARK_THEME: ThemePalette = {
   dangerText: '#EF9A9A',
   inputBg: '#262830',
   disabledBtnBg: '#2A2C33',
-  disabledBtnText: '#6F7580',
+  disabledBtnText: '#8A909B',
   tabBarBg: '#1A1B20',
   highlightText: '#FF7B72',
   badgeBg: '#E53935'

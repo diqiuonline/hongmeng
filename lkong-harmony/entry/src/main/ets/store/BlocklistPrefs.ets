@@ -18,8 +18,19 @@ export class BlocklistPrefs {
   private initPromise: Promise<void> | null = null;
   private initialized: boolean = false;
   private keywords: string[] = [];
+  private lowerKeywords: string[] = [];
   private cloudUsers: BlacklistUserItem[] = [];
   private blockedUidSet: Set<number> = new Set<number>();
+  private keywordsMutated: boolean = false;
+  private usersMutated: boolean = false;
+  private writeChain: Promise<void> = Promise.resolve();
+
+  private enqueueWrite(task: () => Promise<void>): Promise<void> {
+    const next = this.writeChain.then(task, task);
+    this.writeChain = next.catch(() => {
+    });
+    return next;
+  }
 
   private constructor() {
     AppStorage.setOrCreate(KEY_BLOCKLIST_SEQ, 0);
@@ -50,10 +61,21 @@ export class BlocklistPrefs {
       this.prefs = await preferences.getPreferences(context, { name: PREF_NAME });
       const rawKeywords = String(await this.prefs.get(KEY_KEYWORDS, '[]'));
       const rawUsers = String(await this.prefs.get(KEY_CLOUD_USERS, '[]'));
-      this.keywords = parseKeywordArray(rawKeywords);
-      this.cloudUsers = parseBlockedUsers(rawUsers);
-      this.rebuildUidSet();
+      if (!this.keywordsMutated) {
+        this.keywords = parseKeywordArray(rawKeywords);
+        this.rebuildLowerKeywords();
+      }
+      if (!this.usersMutated) {
+        this.cloudUsers = parseBlockedUsers(rawUsers);
+        this.rebuildUidSet();
+      }
       this.initialized = true;
+      if (this.keywordsMutated) {
+        await this.saveKeywords();
+      }
+      if (this.usersMutated) {
+        await this.saveCloudUsers();
+      }
     } catch (error) {
       this.prefs = null;
     }
@@ -83,13 +105,13 @@ export class BlocklistPrefs {
   }
 
   matchBlockedKeyword(text: string): string {
-    if (text.length === 0 || this.keywords.length === 0) {
+    if (text.length === 0 || this.lowerKeywords.length === 0) {
       return '';
     }
     const lower = text.toLowerCase();
-    for (const kw of this.keywords) {
-      if (lower.includes(kw.toLowerCase())) {
-        return kw;
+    for (let i = 0; i < this.lowerKeywords.length; i++) {
+      if (lower.includes(this.lowerKeywords[i])) {
+        return this.keywords[i];
       }
     }
     return '';
@@ -114,6 +136,7 @@ export class BlocklistPrefs {
   }
 
   async replaceCloudBlockedUsers(users: BlacklistUserItem[]): Promise<void> {
+    this.usersMutated = true;
     this.cloudUsers = [];
     const seen = new Set<number>();
     for (const u of users) {
@@ -127,10 +150,41 @@ export class BlocklistPrefs {
     await this.saveCloudUsers();
   }
 
+  async mergeCloudBlockedUsers(users: BlacklistUserItem[]): Promise<void> {
+    if (users.length === 0) {
+      return;
+    }
+    this.usersMutated = true;
+    const seen = new Set<number>();
+    const next: BlacklistUserItem[] = [];
+    for (const existing of this.cloudUsers) {
+      if (existing.uid > 0 && !seen.has(existing.uid)) {
+        seen.add(existing.uid);
+        next.push(existing);
+      }
+    }
+    let changed = false;
+    for (const u of users) {
+      if (u.uid > 0 && !seen.has(u.uid)) {
+        seen.add(u.uid);
+        next.push(u);
+        changed = true;
+      }
+    }
+    if (!changed) {
+      return;
+    }
+    this.cloudUsers = next;
+    this.rebuildUidSet();
+    this.bumpSeq();
+    await this.saveCloudUsers();
+  }
+
   async setUserBlockedLocal(item: BlacklistUserItem, blocked: boolean): Promise<void> {
     if (item.uid <= 0) {
       return;
     }
+    this.usersMutated = true;
     const next: BlacklistUserItem[] = [];
     if (blocked) {
       next.push(item);
@@ -152,25 +206,28 @@ export class BlocklistPrefs {
       return false;
     }
     const lower = trimmed.toLowerCase();
-    for (const existing of this.keywords) {
-      if (existing.toLowerCase() === lower) {
+    for (const existingLower of this.lowerKeywords) {
+      if (existingLower === lower) {
         return false;
       }
     }
     if (this.keywords.length >= MAX_KEYWORDS) {
       return false;
     }
+    this.keywordsMutated = true;
     const next: string[] = [trimmed];
     for (const existing of this.keywords) {
       next.push(existing);
     }
     this.keywords = next;
+    this.rebuildLowerKeywords();
     this.bumpSeq();
     await this.saveKeywords();
     return true;
   }
 
   async removeKeyword(keyword: string): Promise<void> {
+    this.keywordsMutated = true;
     const next: string[] = [];
     for (const existing of this.keywords) {
       if (existing !== keyword) {
@@ -178,11 +235,13 @@ export class BlocklistPrefs {
       }
     }
     this.keywords = next;
+    this.rebuildLowerKeywords();
     this.bumpSeq();
     await this.saveKeywords();
   }
 
   async clearCloudCache(): Promise<void> {
+    this.usersMutated = true;
     this.cloudUsers = [];
     this.blockedUidSet.clear();
     this.bumpSeq();
@@ -190,9 +249,19 @@ export class BlocklistPrefs {
   }
 
   async clearKeywords(): Promise<void> {
+    this.keywordsMutated = true;
     this.keywords = [];
+    this.lowerKeywords = [];
     this.bumpSeq();
     await this.saveKeywords();
+  }
+
+  private rebuildLowerKeywords(): void {
+    const list: string[] = [];
+    for (const kw of this.keywords) {
+      list.push(kw.toLowerCase());
+    }
+    this.lowerKeywords = list;
   }
 
   private rebuildUidSet(): void {
@@ -210,27 +279,33 @@ export class BlocklistPrefs {
   }
 
   private async saveKeywords(): Promise<void> {
-    if (this.prefs === null) {
-      return;
-    }
-    try {
-      await this.prefs.put(KEY_KEYWORDS, JSON.stringify(this.keywords));
-      await this.prefs.flush();
-    } catch (error) {
-      // 忽略写入异常。
-    }
+    const snapshot = JSON.stringify(this.keywords);
+    await this.enqueueWrite(async () => {
+      if (this.prefs === null) {
+        return;
+      }
+      try {
+        await this.prefs.put(KEY_KEYWORDS, snapshot);
+        await this.prefs.flush();
+      } catch (error) {
+        // 忽略写入异常。
+      }
+    });
   }
 
   private async saveCloudUsers(): Promise<void> {
-    if (this.prefs === null) {
-      return;
-    }
-    try {
-      await this.prefs.put(KEY_CLOUD_USERS, JSON.stringify(this.cloudUsers));
-      await this.prefs.flush();
-    } catch (error) {
-      // 忽略写入异常。
-    }
+    const snapshot = JSON.stringify(this.cloudUsers);
+    await this.enqueueWrite(async () => {
+      if (this.prefs === null) {
+        return;
+      }
+      try {
+        await this.prefs.put(KEY_CLOUD_USERS, snapshot);
+        await this.prefs.flush();
+      } catch (error) {
+        // 忽略写入异常。
+      }
+    });
   }
 }
 

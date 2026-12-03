@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import {
   ApiError,
   BookDetailData,
@@ -10,6 +11,7 @@ import { DisplayPrefs } from '../store/DisplayPrefs';
 import { LinkActionDialog } from '../components/LinkActionDialog';
 import { PaginationBar } from '../components/PaginationBar';
 import { StateView } from '../components/StateView';
+import { KEY_BOOK_DATA_DIRTY, KEY_SESSION_EPOCH } from '../utils/AppConfig';
 import {
   AppNavigator,
   BookDetailRouteParams,
@@ -22,9 +24,10 @@ import { renderPostSummary } from '../utils/ContentUtils';
 import { buildPostContentJson } from '../utils/PostComposerUtils';
 import { formatTime, formatWordCount } from '../utils/TimeUtils';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
-import { getHostContext, showToast } from '../utils/UiUtils';
+import { formatBookAvgScore, formatReviewStarScore, getHostContext, showToast } from '../utils/UiUtils';
 
 const STAR_OPTIONS: number[] = [1, 2, 3, 4, 5];
+const RATE_STAR_INDICES: number[] = [4, 3, 2, 1, 0];
 
 /**
  * 书籍详情页：展示书籍封面、评分与简介，支持 1-5 星原生评分、发表新书评、赞/踩书评及查看书评楼层。
@@ -56,15 +59,38 @@ export struct BookDetailPage {
   @State activeLinkUrl: string = '';
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
+  @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChange') sessionEpoch: number = 0;
+  @StorageProp(KEY_BOOK_DATA_DIRTY) @Watch('onBookDataDirtyChange') bookDataDirty: boolean = false;
 
+  private listScroller: Scroller = new Scroller();
   private readyHandled: boolean = false;
   private bootstrapped: boolean = false;
   private disappeared: boolean = false;
   private detailSeq: number = 0;
   private reviewSeq: number = 0;
+  private selfDirtyBump: boolean = false;
 
   aboutToDisappear(): void {
     this.disappeared = true;
+  }
+
+  onSessionEpochChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    this.loadAll(false);
+  }
+
+  onBookDataDirtyChange(): void {
+    if (!this.bootstrapped || this.disappeared || !this.bookDataDirty) {
+      return;
+    }
+    if (this.selfDirtyBump) {
+      this.selfDirtyBump = false;
+      return;
+    }
+    AppStorage.setOrCreate(KEY_BOOK_DATA_DIRTY, false);
+    this.loadAll(true);
   }
 
   private async bootstrap(): Promise<void> {
@@ -178,7 +204,10 @@ export struct BookDetailPage {
           link: this.detail.link,
           ratePercents: this.detail.ratePercents
         };
+        this.selfDirtyBump = true;
+        AppStorage.setOrCreate(KEY_BOOK_DATA_DIRTY, true);
         showToast(this.getUIContext(), `已评分 ${star} 星`);
+        this.loadAll(true);
       } else {
         showToast(this.getUIContext(), '评分未生效，请重试');
       }
@@ -219,6 +248,10 @@ export struct BookDetailPage {
       const next: BookReviewItem[] = [];
       for (const r of this.reviews) {
         if (r.rid === item.rid) {
+          const wasUp = r.likedUp;
+          const nextLikes = isDislike
+            ? (res.likes >= 0 ? res.likes : (wasUp && !res.up ? Math.max(0, r.likes - 1) : r.likes))
+            : (res.likes >= 0 ? res.likes : r.likes);
           next.push({
             rid: r.rid,
             bid: r.bid,
@@ -232,7 +265,7 @@ export struct BookDetailPage {
             dateline: r.dateline,
             lastPostTime: r.lastPostTime,
             replies: r.replies,
-            likes: res.likes >= 0 ? res.likes : r.likes,
+            likes: nextLikes,
             likedUp: res.up,
             likedDown: res.down,
             gems: r.gems,
@@ -245,11 +278,18 @@ export struct BookDetailPage {
         }
       }
       this.reviews = next;
+      this.selfDirtyBump = true;
+      AppStorage.setOrCreate(KEY_BOOK_DATA_DIRTY, true);
     } catch (error) {
       if (this.disappeared) {
         return;
       }
-      showToast(this.getUIContext(), error instanceof ApiError ? error.message : '操作失败，请重试');
+      if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        showToast(this.getUIContext(), error.message);
+        AppNavigator.getInstance().push(Routes.LOGIN);
+      } else {
+        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '操作失败，请重试');
+      }
     } finally {
       if (!this.disappeared) {
         this.likingRid = 0;
@@ -275,6 +315,8 @@ export struct BookDetailPage {
       }
       this.reviewDraft = '';
       this.showWriteModal = false;
+      this.selfDirtyBump = true;
+      AppStorage.setOrCreate(KEY_BOOK_DATA_DIRTY, true);
       showToast(this.getUIContext(), '书评发表成功');
       this.loadReviews(1);
       if (rid > 0) {
@@ -401,7 +443,7 @@ export struct BookDetailPage {
             .justifyContent(FlexAlign.Center)
           } else {
             Refresh({ refreshing: $$this.refreshing }) {
-              List({ space: 10 }) {
+              List({ space: 10, scroller: this.listScroller }) {
                 ListItem() {
                   Column({ space: 10 }) {
                     Row({ space: 12 }) {
@@ -439,11 +481,7 @@ export struct BookDetailPage {
                             .fontColor(getTheme(this.isDark).textSecondary)
                         }
                         Row({ space: 8 }) {
-                          Text(
-                            this.detail.book.score > 0
-                              ? `${(this.detail.book.score / 10).toFixed(1)} 分`
-                              : '暂无评分'
-                          )
+                          Text(formatBookAvgScore(this.detail.book.score))
                             .fontSize(13)
                             .fontWeight(FontWeight.Bold)
                             .fontColor(getTheme(this.isDark).accent)
@@ -484,8 +522,8 @@ export struct BookDetailPage {
                     .alignItems(VerticalAlign.Top)
 
                     if (this.detail.book.tags.length > 0) {
-                      Row({ space: 6 }) {
-                        ForEach(this.detail.book.tags.slice(0, 5), (tag: string) => {
+                      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(6) } }) {
+                        ForEach(this.detail.book.tags.slice(0, 8), (tag: string) => {
                           Text(tag)
                             .fontSize(10)
                             .fontColor(getTheme(this.isDark).accent)
@@ -519,6 +557,18 @@ export struct BookDetailPage {
                       .alignItems(HorizontalAlign.Start)
                     }
 
+                    if (this.detail.banned) {
+                      Row() {
+                        Text('该书籍当前处于锁定或封禁状态，部分互动操作可能受限')
+                          .fontSize(12)
+                          .fontColor(getTheme(this.isDark).dangerText)
+                      }
+                      .width('100%')
+                      .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+                      .backgroundColor(getTheme(this.isDark).dangerBg)
+                      .borderRadius(8)
+                    }
+
                     Divider().color(getTheme(this.isDark).divider).strokeWidth(1)
 
                     Row({ space: 6 }) {
@@ -549,6 +599,44 @@ export struct BookDetailPage {
                       )
                     }
                     .width('100%')
+
+                    if (this.detail.ratePercents.length >= 5) {
+                      Column({ space: 5 }) {
+                        ForEach(RATE_STAR_INDICES, (starIdx: number) => {
+                          Row({ space: 8 }) {
+                            Text(`${starIdx + 1}星`)
+                              .fontSize(11)
+                              .fontColor(getTheme(this.isDark).textSecondary)
+                              .width(26)
+                            Row() {
+                              Row()
+                                .height(6)
+                                .width(
+                                  `${Math.max(0, Math.min(100, this.detail !== null && starIdx < this.detail.ratePercents.length ? this.detail.ratePercents[starIdx] : 0))}%`
+                                )
+                                .backgroundColor(getTheme(this.isDark).accentSolid)
+                                .borderRadius(3)
+                            }
+                            .layoutWeight(1)
+                            .height(6)
+                            .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                            .borderRadius(3)
+                            Text(
+                              `${this.detail !== null && starIdx < this.detail.ratePercents.length ? this.detail.ratePercents[starIdx] : 0}%`
+                            )
+                              .fontSize(11)
+                              .fontColor(getTheme(this.isDark).textMuted)
+                              .width(34)
+                              .textAlign(TextAlign.End)
+                          }
+                          .width('100%')
+                        }, (starIdx: number) =>
+                          `${this.isDark ? 'd' : 'l'}_rp_${starIdx}_${this.detail !== null && starIdx < this.detail.ratePercents.length ? this.detail.ratePercents[starIdx] : 0}`
+                        )
+                      }
+                      .width('100%')
+                      .padding({ top: 4 })
+                    }
                   }
                   .width('100%')
                   .padding(14)
@@ -635,11 +723,20 @@ export struct BookDetailPage {
                             .onClick(() => {
                               this.openUserProfile(item.authorId, item.authorName);
                             })
-                          if (item.score > 0) {
-                            Text(item.score > 10 ? `${(item.score / 10).toFixed(1)}分` : `${item.score}★`)
+                          if (formatReviewStarScore(item.score).length > 0) {
+                            Text(formatReviewStarScore(item.score))
                               .fontSize(10)
                               .fontColor(getTheme(this.isDark).bannerText)
                               .backgroundColor(getTheme(this.isDark).bannerBg)
+                              .borderRadius(4)
+                              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                          }
+                          if (item.gems > 0) {
+                            Text(`龙粮 ${item.gems}`)
+                              .fontSize(10)
+                              .fontWeight(FontWeight.Medium)
+                              .fontColor(Color.White)
+                              .backgroundColor('#F5600E')
                               .borderRadius(4)
                               .padding({ left: 5, right: 5, top: 1, bottom: 1 })
                           }
@@ -700,7 +797,7 @@ export struct BookDetailPage {
                       })
                     }
                   }, (item: BookReviewItem) =>
-                    `${this.isDark ? 'd' : 'l'}_bdr_${this.reviewsPage}_${item.rid}_${item.likes}_${item.likedUp ? '1' : '0'}_${item.likedDown ? '1' : '0'}`
+                    `${this.isDark ? 'd' : 'l'}_bdr_${this.reviewsPage}_${item.rid}_${item.likes}_${item.likedUp ? '1' : '0'}_${item.likedDown ? '1' : '0'}_${item.gems}`
                   )
                 }
               }
@@ -720,9 +817,11 @@ export struct BookDetailPage {
                 hasMore: this.reviewsHasMore,
                 loading: this.reviewsLoading,
                 onPrev: () => {
+                  this.listScroller.scrollToIndex(1, false);
                   this.loadReviews(this.reviewsPage - 1);
                 },
                 onNext: () => {
+                  this.listScroller.scrollToIndex(1, false);
                   this.loadReviews(this.reviewsPage + 1);
                 }
               })
@@ -735,56 +834,65 @@ export struct BookDetailPage {
 
         if (this.showWriteModal) {
           Column() {
-            Column({ space: 12 }) {
-              Text(`为《${this.displayTitle()}》写书评`)
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(getTheme(this.isDark).textPrimary)
+            Column() {
+              Scroll() {
+                Column({ space: 12 }) {
+                  Text(`为《${this.displayTitle()}》写书评`)
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(getTheme(this.isDark).textPrimary)
 
-              TextArea({
-                placeholder: '分享你的阅读体验、亮点与槽点…',
-                text: this.reviewDraft
-              })
+                  TextArea({
+                    placeholder: '分享你的阅读体验、亮点与槽点…',
+                    text: this.reviewDraft
+                  })
+                    .width('100%')
+                    .height(140)
+                    .fontSize(14)
+                    .fontColor(getTheme(this.isDark).textPrimary)
+                    .placeholderColor(getTheme(this.isDark).textMuted)
+                    .backgroundColor(getTheme(this.isDark).inputBg)
+                    .onChange((val: string) => {
+                      this.reviewDraft = val;
+                    })
+
+                  Row({ space: 10 }) {
+                    Button('取消')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                      .enabled(!this.submittingReview)
+                      .onClick(() => {
+                        if (!this.submittingReview) {
+                          this.showWriteModal = false;
+                        }
+                      })
+                    Button(this.submittingReview ? '发表中...' : '发表书评')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(
+                        this.submittingReview ? getTheme(this.isDark).disabledBtnBg : getTheme(this.isDark).accentSolid
+                      )
+                      .fontColor(this.submittingReview ? getTheme(this.isDark).disabledBtnText : Color.White)
+                      .enabled(!this.submittingReview)
+                      .onClick(() => {
+                        this.submitNewReview();
+                      })
+                  }
+                  .width('100%')
+                }
                 .width('100%')
-                .height(140)
-                .fontSize(14)
-                .fontColor(getTheme(this.isDark).textPrimary)
-                .placeholderColor(getTheme(this.isDark).textMuted)
-                .backgroundColor(getTheme(this.isDark).inputBg)
-                .onChange((val: string) => {
-                  this.reviewDraft = val;
-                })
-
-              Row({ space: 10 }) {
-                Button('取消')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                  .fontColor(getTheme(this.isDark).textSecondary)
-                  .enabled(!this.submittingReview)
-                  .onClick(() => {
-                    if (!this.submittingReview) {
-                      this.showWriteModal = false;
-                    }
-                  })
-                Button(this.submittingReview ? '发表中...' : '发表书评')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(
-                    this.submittingReview ? getTheme(this.isDark).disabledBtnBg : getTheme(this.isDark).accentSolid
-                  )
-                  .fontColor(this.submittingReview ? getTheme(this.isDark).disabledBtnText : Color.White)
-                  .enabled(!this.submittingReview)
-                  .onClick(() => {
-                    this.submitNewReview();
-                  })
+                .alignItems(HorizontalAlign.Start)
               }
               .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('88%')
-            .constraintSize({ maxWidth: 440 })
+            .constraintSize({ maxWidth: 440, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
@@ -834,6 +942,8 @@ export struct BookDetailPage {
       }
       if (this.needLogin && CookieStore.getInstance().hasCookie()) {
         this.loadAll(false);
+      } else if (this.bookDataDirty) {
+        this.onBookDataDirtyChange();
       }
     })
     .onBackPressed(() => {

@@ -132,11 +132,39 @@ function parseNumberArray(raw: Object[]): number[] {
     if (typeof item === 'number' && isFinite(item)) {
       list.push(item);
     } else if (typeof item === 'string') {
-      const n = Number(item);
+      const trimmed = item.trim();
+      if (trimmed.length === 0) {
+        continue;
+      }
+      const n = Number(trimmed);
       if (isFinite(n)) {
         list.push(n);
       }
     }
+  }
+  return list;
+}
+
+function parsePollOptionArray(raw: Object[]): string[] {
+  const list: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      list.push(trimmed.length > 0 ? trimmed : `选项 ${i + 1}`);
+    } else if (typeof item === 'number' && isFinite(item)) {
+      list.push(String(item));
+    } else {
+      list.push(`选项 ${i + 1}`);
+    }
+  }
+  return list;
+}
+
+function parsePollResultsMap(rec: Record<string, Object>, optionCount: number): number[] {
+  const list: number[] = [];
+  for (let i = 0; i < optionCount; i++) {
+    list.push(pickNumber(rec, [String(i)]));
   }
   return list;
 }
@@ -436,6 +464,7 @@ function parsePostItemRecord(record: Record<string, Object>, threadAuthorId: num
     floor: pickString(record, ['lou']),
     authorName: pickString(user, ['name']),
     authorId: postUserId,
+    authorAvatarUrl: buildUserAvatarUrl(postUserId, pickString(user, ['avatar'])),
     postTime: pickString(record, ['dateline']),
     contentHtml: pickString(record, ['content']),
     isAuthor: threadAuthorId > 0 && postUserId === threadAuthorId,
@@ -481,6 +510,7 @@ export function parseThreadPageGraphql(
     title: pickString(threadRecord, ['title']),
     authorName: pickString(author, ['name']),
     authorId: threadAuthorId,
+    authorAvatarUrl: buildUserAvatarUrl(threadAuthorId, pickString(author, ['avatar'])),
     postTime: pickString(threadRecord, ['dateline', 'lastpost']),
     replyCount: pickNumber(threadRecord, ['replies']),
     viewCount: pickNumber(threadRecord, ['views']),
@@ -488,6 +518,7 @@ export function parseThreadPageGraphql(
     fid: pickNumber(threadRecord, ['fid']),
     firstPid: firstPid,
     isLocked: pickBoolean(threadRecord, ['lock']),
+    isDigest: pickNumber(threadRecord, ['digest']) > 0,
     highlight: pickNumber(threadRecord, ['highlight']),
     tags: parseThreadTags(pickArray(threadRecord, ['tags'])),
     resolvedPage: effectivePage
@@ -505,16 +536,16 @@ function parsePollRecord(record: Record<string, Object>): PollItem | null {
   if (pollId.length === 0) {
     return null;
   }
-  // items 和 results 在部分响应里可能是 JSON 字符串或数组
+  // items 和 results 在部分响应里可能是 JSON 字符串或数组/映射对象
   let items: string[] = [];
   const rawItems = record['items'];
   if (Array.isArray(rawItems)) {
-    items = parseStringArray(rawItems as Object[]);
+    items = parsePollOptionArray(rawItems as Object[]);
   } else if (typeof rawItems === 'string') {
     try {
       const parsed = JSON.parse(rawItems) as Object;
       if (Array.isArray(parsed)) {
-        items = parseStringArray(parsed as Object[]);
+        items = parsePollOptionArray(parsed as Object[]);
       }
     } catch (e) {
       // 忽略异常。
@@ -530,15 +561,14 @@ function parsePollRecord(record: Record<string, Object>): PollItem | null {
       const parsed = JSON.parse(rawResults) as Object;
       if (Array.isArray(parsed)) {
         results = parseNumberArray(parsed as Object[]);
+      } else if (parsed !== null && parsed !== undefined && typeof parsed === 'object') {
+        results = parsePollResultsMap(asRecord(parsed), items.length);
       }
     } catch (e) {
       // 忽略异常。
     }
   } else if (rawResults !== undefined && rawResults !== null && typeof rawResults === 'object') {
-    const rec = asRecord(rawResults);
-    for (let i = 0; i < items.length; i++) {
-      results.push(pickNumber(rec, [String(i)]));
-    }
+    results = parsePollResultsMap(asRecord(rawResults), items.length);
   }
 
   let myPoll: number[] = [];
@@ -1003,7 +1033,12 @@ export function parseFavoriteGroupDetail(data: Object, page: number): FavoriteGr
       contentHtml: parsed.contentHtml,
       typeName: parsed.typeName,
       bookBid: parsed.bookBid,
-      bookTitle: parsed.bookTitle
+      bookTitle: parsed.bookTitle,
+      bookAuthor: parsed.bookAuthor,
+      bookScore: parsed.bookScore,
+      quotePid: parsed.quotePid,
+      quoteAuthorName: parsed.quoteAuthorName,
+      quoteContentHtml: parsed.quoteContentHtml
     });
   }
 
@@ -1173,8 +1208,9 @@ export function parseNoticeList(data: Object): NoticeListResult {
       }
       const actionText = formatModifyActionText(opKey, argsObj);
       const reason = pickString(argsObj, ['reason']);
-      summary = action === 'modifyThread' ? `你的主题被${actionText}了` : `你的帖子被${actionText}了`;
-      fullContent = reason.length > 0 ? `${summary}\n原因：${reason}` : summary;
+      const baseSummary = action === 'modifyThread' ? `你的主题被${actionText}了` : `你的帖子被${actionText}了`;
+      summary = reason.length > 0 ? `${baseSummary}（原因：${reason}）` : baseSummary;
+      fullContent = reason.length > 0 ? `${baseSummary}\n原因：${reason}` : baseSummary;
     } else if (action === 'note') {
       const noteValue = contentObj['note'];
       if (typeof noteValue === 'string') {
@@ -1190,8 +1226,10 @@ export function parseNoticeList(data: Object): NoticeListResult {
         summary = contentRaw.length > 0 ? renderPostSummary(contentRaw, 160) : '系统通知';
       }
     } else {
-      const rendered = contentRaw.length > 0 ? renderPostContent(contentRaw) : '';
-      summary = title.length > 0 ? title : (rendered.length > 0 ? renderPostSummary(contentRaw, 160) : '收到一条新通知');
+      const extractedText = pickString(contentObj, ['note', 'reason', 'msg', 'message', 'content', 'title']);
+      const fallbackRaw = extractedText.length > 0 ? extractedText : contentRaw;
+      const rendered = fallbackRaw.length > 0 ? renderPostContent(fallbackRaw) : '';
+      summary = title.length > 0 ? title : (rendered.length > 0 ? renderPostSummary(fallbackRaw, 160) : '收到一条新通知');
       fullContent = rendered.length > 0 ? rendered : summary;
     }
 
@@ -1241,7 +1279,12 @@ export function parseAtMeList(data: Object): AtMeListResult {
       contentHtml: parsed.contentHtml,
       typeName: parsed.typeName,
       bookBid: parsed.bookBid,
-      bookTitle: parsed.bookTitle
+      bookTitle: parsed.bookTitle,
+      bookAuthor: parsed.bookAuthor,
+      bookScore: parsed.bookScore,
+      quotePid: parsed.quotePid,
+      quoteAuthorName: parsed.quoteAuthorName,
+      quoteContentHtml: parsed.quoteContentHtml
     });
   }
 
@@ -1609,10 +1652,8 @@ function parseBookListSummaryRecord(record: Record<string, Object>): BookListSum
   if (uid <= 0) {
     uid = pickNumber(record, ['uid']);
   }
-  let avatar = pickString(authorObj, ['avatar']);
-  if (avatar.length === 0) {
-    avatar = pickString(record, ['avatar']);
-  }
+  const authorAvatar = pickString(authorObj, ['avatar']);
+  const coverRaw = pickString(record, ['avatar']);
   return {
     listId: listId,
     uid: uid,
@@ -1625,7 +1666,8 @@ function parseBookListSummaryRecord(record: Record<string, Object>): BookListSum
     createdAt: pickString(record, ['createdAt']),
     lastActiveAt: pickString(record, ['lastActiveAt', 'createdAt']),
     authorName: pickString(authorObj, ['name']),
-    authorAvatarUrl: buildUserAvatarUrl(uid, avatar),
+    authorAvatarUrl: buildUserAvatarUrl(uid, authorAvatar),
+    coverUrl: buildBookCoverUrl(coverRaw),
     isFavorited: pickBoolean(record, ['isFavorited'])
   };
 }
@@ -1640,8 +1682,12 @@ export function parseBookListsPage(data: Object, fieldName: string): BookListPag
       continue;
     }
     const rec = asRecord(rawItem);
-    // 兼容 getMyFavoriteBookLists 的 { listId, bookList: { ... } } 嵌套结构
+    // 兼容 getMyFavoriteBookLists 的 { listId, bookList: { ... } } 嵌套结构，bookList 为空说明原书单已删
+    const hasNestedKey = Object.keys(rec).indexOf('bookList') >= 0;
     const nested = pickObject(rec, ['bookList']);
+    if (hasNestedKey && pickString(nested, ['listId']).length === 0) {
+      continue;
+    }
     const target = pickString(nested, ['listId']).length > 0 ? nested : rec;
     const parsed = parseBookListSummaryRecord(target);
     if (parsed !== null) {
@@ -1673,6 +1719,7 @@ export function parseBookListDetail(data: Object, page: number): BookListDetailD
     lastActiveAt: '',
     authorName: '',
     authorAvatarUrl: '',
+    coverUrl: '',
     isFavorited: false
   };
 

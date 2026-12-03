@@ -83,6 +83,9 @@ export interface BookReviewDetailRouteParams {
   pid?: string;
 }
 
+class EmptyRouteParam {
+}
+
 /**
  * 集中式 Navigation 路由栈管理器，替代已废弃的 @kit.ArkUI router 模块。
  * 内置防抖保护，避免快速连点导致同一页面重复压栈。
@@ -124,16 +127,18 @@ export class AppNavigator {
 
   push(name: string, param?: Object): void {
     const now = Date.now();
-    if (name === this.lastPushName && now - this.lastPushAt < 280) {
+    const delta = now - this.lastPushAt;
+    if (name === this.lastPushName && delta >= 0 && delta < 280) {
       return;
     }
     this.lastPushName = name;
     this.lastPushAt = now;
-    this.stack.pushPathByName(name, param === undefined ? null : param, true);
+    this.stack.pushPathByName(name, param, true);
   }
 
   replace(name: string, param?: Object): void {
-    this.stack.replacePathByName(name, param === undefined ? null : param, true);
+    const safeParam: Object = param === undefined ? new EmptyRouteParam() : param;
+    this.stack.replacePathByName(name, safeParam, true);
   }
 
   pop(): void {

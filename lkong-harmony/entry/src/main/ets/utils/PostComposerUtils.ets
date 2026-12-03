@@ -1,5 +1,5 @@
 import { NoticeCount, UploadedImage } from '../model/Models';
-import { asRecord, pickArray, pickBoolean, pickNumber, pickObject, pickString } from '../network/JsonUtils';
+import { asRecord, hasNumericField, pickArray, pickBoolean, pickNumber, pickObject, pickString } from '../network/JsonUtils';
 import { AppConfig } from './AppConfig';
 import { parsePostBlocks } from './ContentUtils';
 
@@ -96,7 +96,7 @@ interface SlateImageNode {
 }
 
 export function recordRecentEmotion(id: number): void {
-  if (id <= 0) {
+  if (id < 0) {
     return;
   }
   const idx = recentEmotionIds.indexOf(id);
@@ -168,8 +168,35 @@ export function removeTokenOrCharAt(text: string, caretIndex: number): TextEditR
   };
 }
 
-export function removeLastTokenOrChar(text: string): string {
-  return removeTokenOrCharAt(text, text.length).text;
+/**
+ * 删除或调序附件时，按旧 1-based 编号到新编号映射同步重编正文 `[img:N]` 占位；
+ * 已被删除的独占行占位会整行移除，行内占位清除该标记。
+ */
+export function remapImagePlaceholders(text: string, oldToNewIndex: Map<number, number>): string {
+  if (text.length === 0 || !text.includes('[img:')) {
+    return text;
+  }
+  const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const lines = normalized.split('\n');
+  const outLines: string[] = [];
+  for (const line of lines) {
+    const standalone = /^\s*\[img:(\d+)\]\s*$/.exec(line);
+    if (standalone !== null) {
+      const oldNum = Number(standalone[1]);
+      const mapped = oldToNewIndex.get(oldNum);
+      if (mapped !== undefined && mapped > 0) {
+        outLines.push(`[img:${mapped}]`);
+      }
+      continue;
+    }
+    const replaced = line.replace(/\[img:(\d+)\]/g, (_m: string, numStr: string) => {
+      const oldNum = Number(numStr);
+      const mapped = oldToNewIndex.get(oldNum);
+      return mapped !== undefined && mapped > 0 ? `[img:${mapped}]` : '';
+    });
+    outLines.push(replaced);
+  }
+  return outLines.join('\n');
 }
 
 export function hasPublishableContent(rawText: string, images: UploadedImage[]): boolean {
@@ -200,22 +227,46 @@ export function buildPostContentJson(
     lines.pop();
   }
 
-  const mentionMap = new Map<string, number>();
+  const dedupMentionMap = new Map<string, number>();
   for (const ref of mentionRefs) {
     if (ref.uid > 0 && ref.name.length > 0) {
-      mentionMap.set(ref.name, ref.uid);
+      dedupMentionMap.set(ref.name, ref.uid);
     }
   }
+  const sortedMentions: MentionRef[] = [];
+  dedupMentionMap.forEach((uid: number, name: string) => {
+    sortedMentions.push({ uid: uid, name: name });
+  });
+  sortedMentions.sort((a: MentionRef, b: MentionRef) => b.name.length - a.name.length);
 
   const usedImageIndices = new Set<number>();
   const blocks: Object[] = [];
 
   for (const line of lines) {
-    const trimmedLine = line.trim();
-    const standaloneImg = /^\[img:(\d+)\]$/.exec(trimmedLine);
-    if (standaloneImg !== null) {
-      const idx = Number(standaloneImg[1]) - 1;
+    if (!line.includes('[img:')) {
+      const paragraphNode: SlateParagraphNode = {
+        type: 'paragraph',
+        children: parseInlineLineToSlateChildren(line, sortedMentions)
+      };
+      blocks.push(paragraphNode);
+      continue;
+    }
+
+    const imgRegex = /\[img:(\d+)\]/g;
+    let lastPos = 0;
+    let imgMatch: RegExpExecArray | null = imgRegex.exec(line);
+    let emittedAnyBlock = false;
+    while (imgMatch !== null) {
+      const idx = Number(imgMatch[1]) - 1;
       if (!isNaN(idx) && idx >= 0 && idx < images.length && images[idx].key.length > 0) {
+        const beforeText = line.slice(lastPos, imgMatch.index);
+        if (beforeText.trim().length > 0) {
+          const beforeNode: SlateParagraphNode = {
+            type: 'paragraph',
+            children: parseInlineLineToSlateChildren(beforeText, sortedMentions)
+          };
+          blocks.push(beforeNode);
+        }
         usedImageIndices.add(idx);
         const img = images[idx];
         const imageNode: SlateImageNode = {
@@ -225,16 +276,20 @@ export function buildPostContentJson(
           height: img.height > 0 ? img.height : 0
         };
         blocks.push(imageNode);
-        continue;
+        emittedAnyBlock = true;
+        lastPos = imgMatch.index + imgMatch[0].length;
       }
+      imgMatch = imgRegex.exec(line);
     }
 
-    const children = parseInlineLineToSlateChildren(line, mentionMap);
-    const paragraphNode: SlateParagraphNode = {
-      type: 'paragraph',
-      children: children
-    };
-    blocks.push(paragraphNode);
+    const tailText = line.slice(lastPos);
+    if (!emittedAnyBlock || tailText.trim().length > 0) {
+      const tailNode: SlateParagraphNode = {
+        type: 'paragraph',
+        children: parseInlineLineToSlateChildren(tailText, sortedMentions)
+      };
+      blocks.push(tailNode);
+    }
   }
 
   for (let i = 0; i < images.length; i++) {
@@ -266,59 +321,89 @@ export function buildPostContentJson(
   return JSON.stringify(blocks);
 }
 
-function parseInlineLineToSlateChildren(line: string, mentionMap: Map<string, number>): Object[] {
-  const children: Object[] = [];
-  // 匹配：[em123] | [文本](https://...) | @用户名
-  const tokenRegex = /\[em(\d+)\]|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|@([^\s@\[,，。！？!?;；:：()（）]+)/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null = tokenRegex.exec(line);
-
-  while (match !== null) {
-    if (match.index > lastIndex) {
-      const textPart: SlateTextLeaf = { text: line.slice(lastIndex, match.index) };
-      children.push(textPart);
-    }
-
-    if (match[1] !== undefined) {
-      const emotionId = Number(match[1]);
-      if (!isNaN(emotionId) && emotionId > 0) {
-        const emotionNode: SlateEmotionNode = { type: 'emotion', id: emotionId };
-        children.push(emotionNode);
-      } else {
-        const fallbackLeaf: SlateTextLeaf = { text: match[0] };
-        children.push(fallbackLeaf);
-      }
-    } else if (match[2] !== undefined && match[3] !== undefined) {
-      const linkLeaf: SlateTextLeaf = { text: match[2] };
-      const linkNode: SlateLinkNode = {
-        type: 'link',
-        url: match[3],
-        children: [linkLeaf]
-      };
-      children.push(linkNode);
-    } else if (match[4] !== undefined) {
-      const mentionName = match[4];
-      const uid = mentionMap.get(mentionName);
-      if (uid !== undefined && uid > 0) {
-        const mentionNode: SlateMentionNode = {
-          type: 'mention',
-          uid: uid,
-          name: mentionName
-        };
-        children.push(mentionNode);
-      } else {
-        const plainMention: SlateTextLeaf = { text: match[0] };
-        children.push(plainMention);
-      }
-    }
-
-    lastIndex = match.index + match[0].length;
-    match = tokenRegex.exec(line);
+function appendPlainSlice(children: Object[], text: string): void {
+  if (text.length === 0) {
+    return;
   }
+  const leaf: SlateTextLeaf = { text: text };
+  children.push(leaf);
+}
 
-  if (lastIndex < line.length) {
-    const tailLeaf: SlateTextLeaf = { text: line.slice(lastIndex) };
-    children.push(tailLeaf);
+function matchMentionAt(line: string, atIndex: number, sortedMentions: MentionRef[]): MentionRef | null {
+  for (const ref of sortedMentions) {
+    if (line.startsWith(ref.name, atIndex + 1)) {
+      return ref;
+    }
+  }
+  return null;
+}
+
+function parseInlineLineToSlateChildren(line: string, sortedMentions: MentionRef[]): Object[] {
+  const children: Object[] = [];
+  const tokenRegex = /\[em(\d+)\]|\[([^\]]+)\]\((https?:\/\/[^\s)]+(?:\([^\s)]*\)[^\s)]*)*)\)/g;
+  let cursor = 0;
+
+  while (cursor < line.length) {
+    tokenRegex.lastIndex = cursor;
+    const tokMatch = tokenRegex.exec(line);
+    const tokIdx = tokMatch !== null ? tokMatch.index : -1;
+
+    let atIdx = -1;
+    let matchedMention: MentionRef | null = null;
+    if (sortedMentions.length > 0) {
+      let searchFrom = cursor;
+      while (searchFrom < line.length) {
+        const nextAt = line.indexOf('@', searchFrom);
+        if (nextAt < 0 || (tokIdx >= 0 && nextAt >= tokIdx)) {
+          break;
+        }
+        const candidate = matchMentionAt(line, nextAt, sortedMentions);
+        if (candidate !== null) {
+          atIdx = nextAt;
+          matchedMention = candidate;
+          break;
+        }
+        searchFrom = nextAt + 1;
+      }
+    }
+
+    if (atIdx >= 0 && matchedMention !== null) {
+      appendPlainSlice(children, line.slice(cursor, atIdx));
+      const mentionNode: SlateMentionNode = {
+        type: 'mention',
+        uid: matchedMention.uid,
+        name: matchedMention.name
+      };
+      children.push(mentionNode);
+      cursor = atIdx + 1 + matchedMention.name.length;
+      continue;
+    }
+
+    if (tokMatch !== null) {
+      appendPlainSlice(children, line.slice(cursor, tokIdx));
+      if (tokMatch[1] !== undefined) {
+        const emotionId = Number(tokMatch[1]);
+        if (!isNaN(emotionId) && emotionId >= 0) {
+          const emotionNode: SlateEmotionNode = { type: 'emotion', id: emotionId };
+          children.push(emotionNode);
+        } else {
+          appendPlainSlice(children, tokMatch[0]);
+        }
+      } else if (tokMatch[2] !== undefined && tokMatch[3] !== undefined) {
+        const linkLeaf: SlateTextLeaf = { text: tokMatch[2] };
+        const linkNode: SlateLinkNode = {
+          type: 'link',
+          url: tokMatch[3],
+          children: [linkLeaf]
+        };
+        children.push(linkNode);
+      }
+      cursor = tokIdx + tokMatch[0].length;
+      continue;
+    }
+
+    appendPlainSlice(children, line.slice(cursor));
+    break;
   }
 
   if (children.length === 0) {
@@ -369,10 +454,10 @@ function extractImageKeyFromUrl(rawUrl: string): string {
 function extractEmotionIdFromUrl(rawUrl: string): number {
   const match = /\/bq\/em(\d+)\.gif/i.exec(rawUrl);
   if (match === null) {
-    return 0;
+    return -1;
   }
   const id = Number(match[1]);
-  return isNaN(id) ? 0 : id;
+  return isNaN(id) ? -1 : id;
 }
 
 class EditExtractState {
@@ -381,7 +466,6 @@ class EditExtractState {
   mentions: MentionRef[] = [];
   mentionUidSet: Set<string> = new Set<string>();
   warningSet: Set<string> = new Set<string>();
-  hasInterleavedImage: boolean = false;
   seenTextAfterImage: boolean = false;
 
   addWarning(label: string): void {
@@ -466,11 +550,11 @@ function extractInlineNode(node: Object, state: EditExtractState): string {
   const attrs = pickObject(rec, ['attrs']);
 
   if (type === 'emotion' || type === 'emoji') {
-    let eid = pickNumber(rec, ['id']);
-    if (eid <= 0) {
+    let eid = hasNumericField(rec, 'id') ? pickNumber(rec, ['id']) : -1;
+    if (eid < 0 && hasNumericField(attrs, 'id')) {
       eid = pickNumber(attrs, ['id']);
     }
-    if (eid > 0) {
+    if (eid >= 0) {
       return formatEmotionToken(eid);
     }
     let url = pickString(rec, ['url', 'src']);
@@ -478,7 +562,7 @@ function extractInlineNode(node: Object, state: EditExtractState): string {
       url = pickString(attrs, ['url', 'src']);
     }
     const urlId = extractEmotionIdFromUrl(url);
-    return urlId > 0 ? formatEmotionToken(urlId) : '[表情]';
+    return urlId >= 0 ? formatEmotionToken(urlId) : '[表情]';
   }
   if (type === 'mention') {
     let uid = pickNumber(rec, ['uid', 'id']);
@@ -515,9 +599,10 @@ function extractInlineNode(node: Object, state: EditExtractState): string {
     return label;
   }
   if (type === 'image') {
-    // 嵌套在段落/列表/引用内的图片不再静默丢失
+    // 嵌套在段落/列表/引用内的图片不再静默丢失；若为被丢弃的外链图则不重复复用前图占位
+    const beforeLen = state.images.length;
     state.addImageFromNode(rec, attrs, false);
-    return state.images.length > 0 ? `\n[img:${state.images.length}]\n` : '';
+    return state.images.length > beforeLen ? `\n[img:${state.images.length}]\n` : '';
   }
   if (type === 'hardBreak' || type === 'hard_break') {
     return '\n';
@@ -729,7 +814,7 @@ export function parseEditablePostContent(raw: string): EditablePostContent {
     for (const inline of blk.inlines) {
       if (inline.kind === 'emotion') {
         const eid = extractEmotionIdFromUrl(inline.url);
-        lineParts.push(eid > 0 ? formatEmotionToken(eid) : inline.text);
+        lineParts.push(eid >= 0 ? formatEmotionToken(eid) : inline.text);
       } else if (inline.href.length > 0) {
         lineParts.push(`[${inline.text}](${inline.href})`);
       } else {

@@ -77,6 +77,23 @@ export function parseLkongUrl(rawUrl: string): ParsedLkongLink {
     }
   }
 
+  // 旧版 Discuz forum.php?mod=viewthread&tid=12345
+  if (/^\/forum\.php$/i.test(pathOnly)) {
+    const tidParam = /(?:^|&)tid=(\d+)/i.exec(queryPart);
+    if (tidParam !== null) {
+      const tid = Number(tidParam[1]);
+      if (!isNaN(tid) && tid > 0) {
+        return {
+          kind: LkongLinkKind.THREAD,
+          id: tid,
+          strId: '',
+          pid: extractPidParam(queryPart, hashPart),
+          page: extractPageParam(queryPart)
+        };
+      }
+    }
+  }
+
   const forumMatch = /^\/forum\/(\d+)(?:\/|$)/i.exec(pathOnly);
   if (forumMatch !== null) {
     const fid = Number(forumMatch[1]);
@@ -91,9 +108,39 @@ export function parseLkongUrl(rawUrl: string): ParsedLkongLink {
     }
   }
 
+  // 旧版 Discuz 版块：/forum-{fid}-{page}.html
+  const legacyForumMatch = /^\/forum-(\d+)-\d+\.html$/i.exec(pathOnly);
+  if (legacyForumMatch !== null) {
+    const fid = Number(legacyForumMatch[1]);
+    if (!isNaN(fid) && fid > 0) {
+      return {
+        kind: LkongLinkKind.FORUM,
+        id: fid,
+        strId: '',
+        pid: '',
+        page: 1
+      };
+    }
+  }
+
   const userMatch = /^\/user\/(\d+)(?:\/|$)/i.exec(pathOnly);
   if (userMatch !== null) {
     const uid = Number(userMatch[1]);
+    if (!isNaN(uid) && uid > 0) {
+      return {
+        kind: LkongLinkKind.USER,
+        id: uid,
+        strId: '',
+        pid: '',
+        page: 1
+      };
+    }
+  }
+
+  // 旧版 Discuz 用户空间：/space-uid-{uid}.html
+  const legacyUserMatch = /^\/space-uid-(\d+)\.html$/i.exec(pathOnly);
+  if (legacyUserMatch !== null) {
+    const uid = Number(legacyUserMatch[1]);
     if (!isNaN(uid) && uid > 0) {
       return {
         kind: LkongLinkKind.USER,
@@ -134,26 +181,30 @@ export function parseLkongUrl(rawUrl: string): ParsedLkongLink {
   }
 
   const bookListMatch = /^\/booklist\/([A-Za-z0-9_-]+)(?:\/|$)/i.exec(pathOnly);
-  if (bookListMatch !== null && bookListMatch[1].toLowerCase() !== 'favorites') {
-    return {
-      kind: LkongLinkKind.BOOKLIST,
-      id: 0,
-      strId: bookListMatch[1],
-      pid: '',
-      page: 1
-    };
+  if (bookListMatch !== null) {
+    const listSlug = bookListMatch[1].toLowerCase();
+    if (listSlug !== 'favorites' && listSlug !== 'create' && listSlug !== 'edit' && listSlug !== 'new') {
+      return {
+        kind: LkongLinkKind.BOOKLIST,
+        id: 0,
+        strId: bookListMatch[1],
+        pid: '',
+        page: 1
+      };
+    }
   }
 
-  const bookReviewMatch = /^\/bookreview\/(\d+)(?:\/|$)/i.exec(pathOnly);
+  const bookReviewMatch = /^\/bookreview\/(\d+)(?:\/(\d+))?(?:\/|$)/i.exec(pathOnly);
   if (bookReviewMatch !== null) {
     const rid = Number(bookReviewMatch[1]);
+    const pageNum = bookReviewMatch[2] !== undefined ? Number(bookReviewMatch[2]) : extractPageParam(queryPart);
     if (!isNaN(rid) && rid > 0) {
       return {
         kind: LkongLinkKind.BOOKREVIEW,
         id: rid,
         strId: '',
         pid: extractPidParam(queryPart, hashPart),
-        page: 1
+        page: !isNaN(pageNum) && pageNum > 0 ? pageNum : 1
       };
     }
   }

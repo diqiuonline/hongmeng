@@ -13,7 +13,7 @@ export interface AttachmentItem {
 
 @Component
 struct AttachmentThumb {
-  @Prop item: AttachmentItem = {
+  @Prop @Watch('onItemChange') item: AttachmentItem = {
     localId: '',
     localUri: '',
     status: 'done',
@@ -37,6 +37,19 @@ struct AttachmentThumb {
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
   @State imgFailed: boolean = false;
+  private lastPreviewSrc: string = '';
+
+  aboutToAppear(): void {
+    this.lastPreviewSrc = this.previewSrc();
+  }
+
+  onItemChange(): void {
+    const nextSrc = this.previewSrc();
+    if (nextSrc !== this.lastPreviewSrc) {
+      this.lastPreviewSrc = nextSrc;
+      this.imgFailed = false;
+    }
+  }
 
   private previewSrc(): string {
     if (this.item.localUri.length > 0) {
@@ -238,7 +251,9 @@ export struct ImageAttachmentBar {
                   this.onMoveRight(id);
                 }
               })
-            }, (item: AttachmentItem) => item.localId)
+            }, (item: AttachmentItem, idx: number) =>
+              `${item.localId}_${item.status}_${item.key}_${item.errorText}_${idx}_${this.items.length}`
+            )
           }
           .padding({ top: 2, bottom: 2 })
         }

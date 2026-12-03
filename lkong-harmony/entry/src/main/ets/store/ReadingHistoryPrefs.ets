@@ -23,6 +23,15 @@ export class ReadingHistoryPrefs {
   private initPromise: Promise<void> | null = null;
   private initialized: boolean = false;
   private items: ReadingProgressItem[] = [];
+  private mutatedInMemory: boolean = false;
+  private writeChain: Promise<void> = Promise.resolve();
+
+  private enqueueWrite(task: () => Promise<void>): Promise<void> {
+    const next = this.writeChain.then(task, task);
+    this.writeChain = next.catch(() => {
+    });
+    return next;
+  }
 
   static getInstance(): ReadingHistoryPrefs {
     return ReadingHistoryPrefs.instance;
@@ -48,8 +57,13 @@ export class ReadingHistoryPrefs {
     try {
       this.prefs = await preferences.getPreferences(context, { name: PREF_NAME });
       const raw = String(await this.prefs.get(KEY_ITEMS, '[]'));
-      this.items = parseProgressList(raw);
+      if (!this.mutatedInMemory) {
+        this.items = parseProgressList(raw);
+      }
       this.initialized = true;
+      if (this.mutatedInMemory) {
+        await this.save();
+      }
     } catch (error) {
       this.prefs = null;
     }
@@ -94,15 +108,19 @@ export class ReadingHistoryPrefs {
   }
 
   private async save(): Promise<void> {
-    if (this.prefs === null) {
-      return;
-    }
-    try {
-      await this.prefs.put(KEY_ITEMS, JSON.stringify(this.items));
-      await this.prefs.flush();
-    } catch (error) {
-      // 忽略阅读进度写入异常。
-    }
+    this.mutatedInMemory = true;
+    const snapshot = JSON.stringify(this.items);
+    await this.enqueueWrite(async () => {
+      if (this.prefs === null) {
+        return;
+      }
+      try {
+        await this.prefs.put(KEY_ITEMS, snapshot);
+        await this.prefs.flush();
+      } catch (error) {
+        // 忽略阅读进度写入异常。
+      }
+    });
   }
 }
 

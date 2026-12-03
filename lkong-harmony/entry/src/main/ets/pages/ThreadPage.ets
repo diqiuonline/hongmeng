@@ -19,7 +19,10 @@ import { LinkActionDialog } from '../components/LinkActionDialog';
 import { PostCard } from '../components/PostCard';
 import { StateView } from '../components/StateView';
 import {
+  KEY_ASSETS_DIRTY,
   KEY_BLOCKLIST_SEQ,
+  KEY_FAVORITES_DIRTY,
+  KEY_SESSION_EPOCH,
   KEY_THREAD_REFRESH_LOU,
   KEY_THREAD_REFRESH_PID,
   KEY_THREAD_REFRESH_SEQ,
@@ -85,6 +88,8 @@ export struct ThreadPage {
   @State fid: number = 0;
   @State firstPid: string = '';
   @State isLocked: boolean = false;
+  @State isDigest: boolean = false;
+  @State isHighlight: boolean = false;
   @State tags: ThreadTag[] = [];
   @State highlightPid: string = '';
   @State page: number = 1;
@@ -147,6 +152,7 @@ export struct ThreadPage {
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
   @StorageProp(KEY_FONT_SIZE) bodyFontSize: number = FontSizePreset.STANDARD;
   @StorageProp(KEY_BLOCKLIST_SEQ) @Watch('onBlocklistChange') blocklistSeq: number = 0;
+  @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChange') sessionEpoch: number = 0;
 
   private rawPosts: PostItem[] = [];
   private displayPosts: PostItem[] = [];
@@ -169,6 +175,16 @@ export struct ThreadPage {
 
   onBlocklistChange(): void {
     this.postsDataSource.notifyDataReload();
+  }
+
+  onSessionEpochChange(): void {
+    if (!this.bootstrapped) {
+      return;
+    }
+    this.syncCurrentUserId();
+    if (this.needLogin && CookieStore.getInstance().hasCookie()) {
+      this.loadPage(this.page, false, this.pendingScrollPid);
+    }
   }
 
   private async bootstrap(): Promise<void> {
@@ -279,6 +295,8 @@ export struct ThreadPage {
         this.fid = data.thread.fid;
       }
       this.isLocked = data.thread.isLocked;
+      this.isDigest = data.thread.isDigest;
+      this.isHighlight = data.thread.highlight > 0;
       this.tags = data.thread.tags;
       if (data.thread.firstPid.length > 0) {
         this.firstPid = data.thread.firstPid;
@@ -601,12 +619,13 @@ export struct ThreadPage {
       return;
     }
     const nextReverse = !this.reverseOrder;
+    const hadAuthorFilter = this.filterAuthorId > 0;
     this.reverseOrder = nextReverse;
     if (nextReverse) {
       this.filterAuthorId = 0;
       this.filterAuthorName = '';
-      if (this.totalPages > 1 && this.page !== this.totalPages) {
-        this.loadPage(this.totalPages, false);
+      if (hadAuthorFilter || (this.totalPages > 1 && this.page !== this.totalPages)) {
+        this.loadPage(Math.max(1, this.totalPages), false);
         return;
       }
     }
@@ -667,14 +686,15 @@ export struct ThreadPage {
     }
     if (this.jumpMode === 'floor') {
       const targetPage = Math.max(1, Math.ceil(parsed / POSTS_PER_PAGE));
-      if (this.filterAuthorId === 0 && targetPage > this.totalPages) {
+      const hadAuthorFilter = this.filterAuthorId > 0;
+      if (!hadAuthorFilter && targetPage > this.totalPages) {
         showToast(this.getUIContext(), `目标楼层超出总页数（约 ${this.totalPages * POSTS_PER_PAGE} 楼内）`);
         return;
       }
       this.showJumpModal = false;
       this.filterAuthorId = 0;
       this.filterAuthorName = '';
-      if (targetPage === this.page) {
+      if (!hadAuthorFilter && targetPage === this.page) {
         this.scrollToTargetFloor(parsed);
       } else {
         this.pendingScrollFloor = parsed;
@@ -795,6 +815,7 @@ export struct ThreadPage {
             floor: post.floor,
             authorName: post.authorName,
             authorId: post.authorId,
+            authorAvatarUrl: post.authorAvatarUrl,
             postTime: post.postTime,
             contentHtml: post.contentHtml,
             isAuthor: post.isAuthor,
@@ -809,6 +830,7 @@ export struct ThreadPage {
       this.justRatedPid = this.rateTargetPid;
       this.syncDisplayPosts(nextPosts);
       this.showRateModal = false;
+      AppStorage.setOrCreate(KEY_ASSETS_DIRTY, true);
       showToast(this.getUIContext(), `评分成功（+${num} 龙币）`);
     } catch (error) {
       if (this.disappeared) {
@@ -1001,6 +1023,7 @@ export struct ThreadPage {
           }
         }
         this.favGroups = nextList;
+        AppStorage.setOrCreate(KEY_FAVORITES_DIRTY, true);
         showToast(
           this.getUIContext(),
           targetUndo ? `已从「${option.title}」移出` : `已收藏到「${option.title}」`
@@ -1072,6 +1095,7 @@ export struct ThreadPage {
       this.newGroupTitle = '';
       this.newGroupDesc = '';
       this.showCreateGroupForm = false;
+      AppStorage.setOrCreate(KEY_FAVORITES_DIRTY, true);
       showToast(
         this.getUIContext(),
         favorited ? `已新建「${title}」并完成收藏` : `已新建「${title}」，点击即可收藏`
@@ -1218,6 +1242,22 @@ export struct ThreadPage {
                   ListItem() {
                     Column({ space: 8 }) {
                       Row({ space: 6 }) {
+                        if (this.isDigest) {
+                          Text('精华')
+                            .fontSize(10)
+                            .fontColor(Color.White)
+                            .backgroundColor('#E65100')
+                            .borderRadius(4)
+                            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                        }
+                        if (this.isHighlight) {
+                          Text('高亮')
+                            .fontSize(10)
+                            .fontColor(getTheme(this.isDark).accent)
+                            .backgroundColor(getTheme(this.isDark).accentBg)
+                            .borderRadius(4)
+                            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                        }
                         if (this.isLocked) {
                           Text('已锁定')
                             .fontSize(10)
@@ -1237,15 +1277,16 @@ export struct ThreadPage {
                       .alignItems(VerticalAlign.Top)
 
                       if (this.tags.length > 0) {
-                        Row({ space: 6 }) {
-                          ForEach(this.tags, (tag: ThreadTag) => {
+                        Flex({ wrap: FlexWrap.Wrap }) {
+                          ForEach(this.tags, (tag: ThreadTag, tagIdx: number) => {
                             Text(`#${tag.name}`)
                               .fontSize(10)
                               .fontColor(getTheme(this.isDark).accent)
                               .backgroundColor(getTheme(this.isDark).accentBg)
                               .borderRadius(4)
                               .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                          }, (tag: ThreadTag) => `th_tag_${tag.id}_${tag.name}`)
+                              .margin({ right: 6, bottom: 4 })
+                          }, (tag: ThreadTag, tagIdx: number) => `th_tag_${tagIdx}_${tag.id}_${tag.name}`)
                         }
                         .width('100%')
                       }
@@ -1415,6 +1456,7 @@ export struct ThreadPage {
                         floor: post.floor,
                         authorName: post.authorName,
                         authorId: post.authorId,
+                        authorAvatarUrl: post.authorAvatarUrl,
                         postTime: formatTime(post.postTime),
                         contentHtml: post.contentHtml,
                         isAuthor: post.isAuthor,
@@ -1481,7 +1523,7 @@ export struct ThreadPage {
                       })
                     }
                   }, (post: PostItem) =>
-                    `${this.loadContentSeq}_${this.page}_${this.reverseOrder ? 'r' : 'f'}_${post.pid}_${post.rates.length}_${post.longjing}_${this.pollsRevision}_${this.votingPollId}_${this.blocklistSeq}_${post.pid === this.highlightPid ? '1' : '0'}_${this.justRatedPid === post.pid ? 'jr' : ''}`
+                    `${this.loadContentSeq}_${this.page}_${this.reverseOrder ? 'r' : 'f'}_${post.pid}_${post.authorAvatarUrl}_${post.rates.length}_${post.longjing}_${post.contentHtml.indexOf('[poll') >= 0 ? `${this.pollsRevision}_${this.votingPollId}` : '0'}_${this.blocklistSeq}_${this.currentUserId}_${post.pid === this.highlightPid ? '1' : '0'}_${this.justRatedPid === post.pid ? 'jr' : ''}`
                   )
                 }
                 .width('100%')
@@ -1574,10 +1616,12 @@ export struct ThreadPage {
 
         if (this.moreTarget !== null) {
           Column() {
-            Column({ space: 10 }) {
-              Text(
-                `${this.moreTarget.floor.length > 0 ? `第 ${this.moreTarget.floor} 楼` : '楼层操作'} · ${this.moreTarget.authorName.length > 0 ? this.moreTarget.authorName : '匿名用户'}`
-              )
+            Column() {
+              Scroll() {
+                Column({ space: 10 }) {
+                  Text(
+                    `${this.moreTarget.floor.length > 0 ? `第 ${this.moreTarget.floor} 楼` : '楼层操作'} · ${this.moreTarget.authorName.length > 0 ? this.moreTarget.authorName : '匿名用户'}`
+                  )
                 .fontSize(15)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(getTheme(this.isDark).textPrimary)
@@ -1683,13 +1727,19 @@ export struct ThreadPage {
                 .onClick(() => {
                   this.moreTarget = null;
                 })
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+              }
+              .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('86%')
-            .constraintSize({ maxWidth: 400 })
+            .constraintSize({ maxWidth: 400, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
-            .alignItems(HorizontalAlign.Start)
             .onClick(() => {
             })
           }
@@ -1704,8 +1754,10 @@ export struct ThreadPage {
 
         if (this.showReportModal) {
           Column() {
-            Column({ space: 12 }) {
-              Text(`举报${this.reportTargetFloor.length > 0 ? `第 ${this.reportTargetFloor} 楼` : '楼层'}`)
+            Column() {
+              Scroll() {
+                Column({ space: 12 }) {
+                  Text(`举报${this.reportTargetFloor.length > 0 ? `第 ${this.reportTargetFloor} 楼` : '楼层'}`)
                 .fontSize(16)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(getTheme(this.isDark).textPrimary)
@@ -1782,13 +1834,19 @@ export struct ThreadPage {
                   })
               }
               .width('100%')
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+              }
+              .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('86%')
-            .constraintSize({ maxWidth: 420 })
+            .constraintSize({ maxWidth: 420, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
-            .alignItems(HorizontalAlign.Start)
             .onClick(() => {
             })
           }
@@ -1805,8 +1863,10 @@ export struct ThreadPage {
 
         if (this.showRateModal) {
           Column() {
-            Column({ space: 12 }) {
-              Text('楼层评分')
+            Column() {
+              Scroll() {
+                Column({ space: 12 }) {
+                  Text('楼层评分')
                 .fontSize(16)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(getTheme(this.isDark).textPrimary)
@@ -1893,13 +1953,19 @@ export struct ThreadPage {
                   })
               }
               .width('100%')
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+              }
+              .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('86%')
-            .constraintSize({ maxWidth: 420 })
+            .constraintSize({ maxWidth: 420, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
-            .alignItems(HorizontalAlign.Start)
             .onClick(() => {
             })
           }
@@ -2152,8 +2218,10 @@ export struct ThreadPage {
 
         if (this.showJumpModal) {
           Column() {
-            Column({ space: 12 }) {
-              Text('快速跳转')
+            Column() {
+              Scroll() {
+                Column({ space: 12 }) {
+                  Text('快速跳转')
                 .fontSize(16)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(getTheme(this.isDark).textPrimary)
@@ -2257,13 +2325,19 @@ export struct ThreadPage {
                 .onClick(() => {
                   this.showJumpModal = false;
                 })
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+              }
+              .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('86%')
-            .constraintSize({ maxWidth: 420 })
+            .constraintSize({ maxWidth: 420, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
-            .alignItems(HorizontalAlign.Start)
             .onClick(() => {
             })
           }
@@ -2339,6 +2413,7 @@ export struct ThreadPage {
           this.loadPage(this.page, false, refreshPid);
         } else if (refreshLou !== undefined && refreshLou > 0) {
           const targetPage = Math.max(1, Math.ceil(refreshLou / POSTS_PER_PAGE));
+          this.pendingScrollFloor = refreshLou;
           this.loadPage(targetPage, false);
         } else {
           this.loadPage(this.page, false);

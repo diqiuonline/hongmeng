@@ -1,6 +1,6 @@
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
-import { LocalDraft, UploadedImage } from '../model/Models';
+import { LocalDraft, QuickUserItem, UploadedImage } from '../model/Models';
 import { asRecord, pickArray, pickNumber, pickString } from '../network/JsonUtils';
 
 const PREF_NAME = 'lkong_local_drafts';
@@ -115,10 +115,28 @@ export class DraftPrefs {
       if (title.trim().length === 0 && content.trim().length === 0 && images.length === 0) {
         return null;
       }
+      const rawMentions = pickArray(record, ['mentions']);
+      const mentions: QuickUserItem[] = [];
+      for (const rawMention of rawMentions) {
+        if (rawMention === null || rawMention === undefined || typeof rawMention !== 'object') {
+          continue;
+        }
+        const mRec = asRecord(rawMention);
+        const mUid = pickNumber(mRec, ['uid']);
+        const mName = pickString(mRec, ['name']);
+        if (mUid > 0 && mName.length > 0 && mentions.length < 30) {
+          mentions.push({
+            uid: mUid,
+            name: mName,
+            avatarUrl: pickString(mRec, ['avatarUrl'])
+          });
+        }
+      }
       const draft: LocalDraft = {
         title: title,
         content: content,
         images: images,
+        mentions: mentions,
         updatedAt: updatedAt
       };
       this.memoryCache.set(key, draft);

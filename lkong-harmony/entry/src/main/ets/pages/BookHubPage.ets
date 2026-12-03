@@ -10,6 +10,7 @@ import { CookieStore } from '../store/CookieStore';
 import { DisplayPrefs } from '../store/DisplayPrefs';
 import { PaginationBar } from '../components/PaginationBar';
 import { StateView } from '../components/StateView';
+import { KEY_BOOK_DATA_DIRTY, KEY_SESSION_EPOCH } from '../utils/AppConfig';
 import {
   AppNavigator,
   BookDetailRouteParams,
@@ -22,7 +23,7 @@ import { safeAvatarInitial } from '../utils/AvatarUtils';
 import { renderPostSummary } from '../utils/ContentUtils';
 import { formatTime, formatWordCount } from '../utils/TimeUtils';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
-import { getHostContext, showToast } from '../utils/UiUtils';
+import { formatBookAvgScore, formatReviewStarScore, getHostContext, showToast } from '../utils/UiUtils';
 
 interface FilterPill {
   value: string;
@@ -37,8 +38,7 @@ const BOOK_LIST_SORTS: FilterPill[] = [
 
 const CATALOG_SORTS: FilterPill[] = [
   { value: 'HOT', label: '热门' },
-  { value: 'SCORE', label: '高分' },
-  { value: 'NEW', label: '最新' }
+  { value: 'NEWEST', label: '最新' }
 ];
 
 const CATALOG_STATUSES: FilterPill[] = [
@@ -52,18 +52,9 @@ const CATALOG_WORDS: FilterPill[] = [
   { value: 'LT_300K', label: '30万内' },
   { value: 'RANGE_300K_500K', label: '30-50万' },
   { value: 'RANGE_500K_1000K', label: '50-100万' },
-  { value: 'RANGE_1000K_2000K', label: '100-200万' }
+  { value: 'RANGE_1000K_2000K', label: '100-200万' },
+  { value: 'GTE_2000K', label: '200万字以上' }
 ];
-
-function formatBookScoreText(score: number): string {
-  if (score <= 0) {
-    return '暂无评分';
-  }
-  if (score > 10) {
-    return `${(score / 10).toFixed(1)} 分`;
-  }
-  return `${score} 星`;
-}
 
 @Component
 struct BookCoverThumb {
@@ -149,6 +140,8 @@ export struct BookHubPage {
   @State catalogNeedLogin: boolean = false;
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
+  @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChange') sessionEpoch: number = 0;
+  @StorageProp(KEY_BOOK_DATA_DIRTY) @Watch('onBookDataDirtyChange') bookDataDirty: boolean = false;
 
   private tabsController: TabsController = new TabsController();
   private bootstrapped: boolean = false;
@@ -163,6 +156,27 @@ export struct BookHubPage {
 
   aboutToDisappear(): void {
     this.disappeared = true;
+  }
+
+  onSessionEpochChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    this.reviewsLoaded = false;
+    this.listsLoaded = false;
+    this.catalogLoaded = false;
+    this.refreshCurrentTab();
+  }
+
+  onBookDataDirtyChange(): void {
+    if (!this.bootstrapped || this.disappeared || !this.bookDataDirty) {
+      return;
+    }
+    AppStorage.setOrCreate(KEY_BOOK_DATA_DIRTY, false);
+    this.reviewsLoaded = false;
+    this.listsLoaded = false;
+    this.catalogLoaded = false;
+    this.refreshCurrentTab();
   }
 
   private async bootstrap(): Promise<void> {
@@ -201,6 +215,7 @@ export struct BookHubPage {
       if (!shouldContinue()) {
         return;
       }
+      let addedCount = 0;
       if (loadMore) {
         const seen = new Set<number>();
         const merged: BookReviewItem[] = [];
@@ -212,6 +227,7 @@ export struct BookHubPage {
           if (!seen.has(item.rid)) {
             seen.add(item.rid);
             merged.push(item);
+            addedCount++;
           }
         }
         this.reviews = merged;
@@ -219,7 +235,9 @@ export struct BookHubPage {
         this.reviews = res.items;
         this.reviewsLoaded = true;
       }
-      this.reviewsHasMore = res.hasMore && res.items.length > 0;
+      const nextTailRid = res.items.length > 0 ? res.items[res.items.length - 1].rid : 0;
+      const cursorAdvanced = !loadMore || (addedCount > 0 && nextTailRid > 0 && nextTailRid !== cursorRid);
+      this.reviewsHasMore = res.hasMore && res.items.length > 0 && cursorAdvanced;
     } catch (error) {
       if (!shouldContinue()) {
         return;
@@ -303,6 +321,7 @@ export struct BookHubPage {
 
     const seq = this.catalogSeq + 1;
     this.catalogSeq = seq;
+    const prevCursor = loadMore ? this.catalogCursor : '';
     const shouldContinue = (): boolean => !this.disappeared && this.catalogSeq === seq;
     try {
       const res = await LkongApi.getInstance().getBookCatalog(
@@ -310,7 +329,7 @@ export struct BookHubPage {
         this.selectedStatus,
         this.selectedWordRange,
         this.selectedCatalogSort,
-        loadMore ? this.catalogCursor : '',
+        prevCursor,
         shouldContinue
       );
       if (!shouldContinue()) {
@@ -337,8 +356,9 @@ export struct BookHubPage {
         this.catalogBooks = res.list;
         this.catalogLoaded = true;
       }
+      const cursorChanged = !loadMore || res.nextCursor !== prevCursor;
       this.catalogCursor = res.nextCursor;
-      this.catalogHasMore = res.hasMore && res.nextCursor.length > 0;
+      this.catalogHasMore = res.hasMore && res.nextCursor.length > 0 && cursorChanged;
     } catch (error) {
       if (!shouldContinue()) {
         return;
@@ -543,11 +563,20 @@ export struct BookHubPage {
                           .fontColor(getTheme(this.isDark).textMuted)
                           .maxLines(1)
                       }
-                      if (item.score > 0) {
-                        Text(formatBookScoreText(item.score))
+                      if (formatReviewStarScore(item.score).length > 0) {
+                        Text(formatReviewStarScore(item.score))
                           .fontSize(10)
                           .fontColor(getTheme(this.isDark).bannerText)
                           .backgroundColor(getTheme(this.isDark).bannerBg)
+                          .borderRadius(4)
+                          .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                      }
+                      if (item.gems > 0) {
+                        Text(`龙粮 ${item.gems}`)
+                          .fontSize(10)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(Color.White)
+                          .backgroundColor('#F5600E')
                           .borderRadius(4)
                           .padding({ left: 5, right: 5, top: 1, bottom: 1 })
                       }
@@ -744,70 +773,78 @@ export struct BookHubPage {
             List({ space: 10 }) {
               ForEach(this.bookLists, (bl: BookListSummary) => {
                 ListItem() {
-                  Column({ space: 6 }) {
-                    Row({ space: 6 }) {
-                      Text(bl.title)
-                        .fontSize(15)
-                        .fontWeight(FontWeight.Bold)
-                        .fontColor(getTheme(this.isDark).textPrimary)
-                        .layoutWeight(1)
-                        .maxLines(2)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      if (bl.category.length > 0) {
-                        Text(bl.category)
-                          .fontSize(10)
-                          .fontColor(getTheme(this.isDark).accent)
-                          .backgroundColor(getTheme(this.isDark).accentBg)
-                          .borderRadius(4)
-                          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                  Row({ space: 12 }) {
+                    BookCoverThumb({
+                      coverUrl: bl.coverUrl.length > 0 ? bl.coverUrl : bl.authorAvatarUrl,
+                      title: bl.title
+                    })
+                    Column({ space: 6 }) {
+                      Row({ space: 6 }) {
+                        Text(bl.title)
+                          .fontSize(15)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor(getTheme(this.isDark).textPrimary)
+                          .layoutWeight(1)
+                          .maxLines(2)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        if (bl.category.length > 0) {
+                          Text(bl.category)
+                            .fontSize(10)
+                            .fontColor(getTheme(this.isDark).accent)
+                            .backgroundColor(getTheme(this.isDark).accentBg)
+                            .borderRadius(4)
+                            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                        }
                       }
-                    }
-                    .width('100%')
+                      .width('100%')
 
-                    if (bl.description.length > 0) {
-                      Text(bl.description)
-                        .width('100%')
-                        .fontSize(13)
-                        .lineHeight(19)
-                        .fontColor(getTheme(this.isDark).textSecondary)
-                        .maxLines(2)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    }
-
-                    Row({ space: 8 }) {
-                      if (bl.authorName.length > 0) {
-                        Text(bl.authorName)
-                          .fontSize(12)
-                          .fontColor(bl.uid > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary)
-                          .onClick(() => {
-                            this.openUserProfile(bl.uid, bl.authorName);
-                          })
+                      if (bl.description.length > 0) {
+                        Text(bl.description)
+                          .width('100%')
+                          .fontSize(13)
+                          .lineHeight(19)
+                          .fontColor(getTheme(this.isDark).textSecondary)
+                          .maxLines(2)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
                       }
-                      Text(`${bl.bookCount} 本`)
-                        .fontSize(11)
-                        .fontColor(getTheme(this.isDark).textMuted)
-                      Text(`收藏 ${bl.favoritedCount}`)
-                        .fontSize(11)
-                        .fontColor(getTheme(this.isDark).textMuted)
-                      Blank()
-                      if (bl.lastActiveAt.length > 0) {
-                        Text(formatTime(bl.lastActiveAt))
+
+                      Row({ space: 8 }) {
+                        if (bl.authorName.length > 0) {
+                          Text(bl.authorName)
+                            .fontSize(12)
+                            .fontColor(bl.uid > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary)
+                            .onClick(() => {
+                              this.openUserProfile(bl.uid, bl.authorName);
+                            })
+                        }
+                        Text(`${bl.bookCount} 本`)
                           .fontSize(11)
                           .fontColor(getTheme(this.isDark).textMuted)
+                        Text(`收藏 ${bl.favoritedCount}`)
+                          .fontSize(11)
+                          .fontColor(getTheme(this.isDark).textMuted)
+                        Blank()
+                        if (bl.lastActiveAt.length > 0) {
+                          Text(formatTime(bl.lastActiveAt))
+                            .fontSize(11)
+                            .fontColor(getTheme(this.isDark).textMuted)
+                        }
                       }
+                      .width('100%')
                     }
-                    .width('100%')
+                    .layoutWeight(1)
+                    .alignItems(HorizontalAlign.Start)
                   }
                   .width('100%')
                   .padding(14)
                   .backgroundColor(getTheme(this.isDark).cardBg)
                   .borderRadius(12)
-                  .alignItems(HorizontalAlign.Start)
+                  .alignItems(VerticalAlign.Top)
                   .onClick(() => {
                     this.openBookListDetail(bl.listId, bl.title);
                   })
                 }
-              }, (bl: BookListSummary) => `${this.isDark ? 'd' : 'l'}_bl_${this.listsPage}_${bl.listId}`)
+              }, (bl: BookListSummary) => `${this.isDark ? 'd' : 'l'}_bl_${this.listsPage}_${bl.listId}_${bl.coverUrl}_${bl.favoritedCount}`)
             }
             .width('100%')
             .height('100%')
@@ -1006,7 +1043,7 @@ export struct BookHubPage {
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                       if (book.score > 0) {
-                        Text(formatBookScoreText(book.score))
+                        Text(formatBookAvgScore(book.score))
                           .fontSize(11)
                           .fontWeight(FontWeight.Bold)
                           .fontColor(getTheme(this.isDark).accent)
@@ -1148,7 +1185,7 @@ export struct BookHubPage {
         .width('100%')
         .padding({ left: 16, right: 16, bottom: 10 })
 
-        Tabs({ barPosition: BarPosition.Start, index: 0, controller: this.tabsController }) {
+        Tabs({ barPosition: BarPosition.Start, index: this.activeTab, controller: this.tabsController }) {
           TabContent() {
             this.renderReviewsTab()
           }
@@ -1176,6 +1213,10 @@ export struct BookHubPage {
     .hideTitleBar(true)
     .onShown(() => {
       if (!this.bootstrapped || !CookieStore.getInstance().hasCookie()) {
+        return;
+      }
+      if (this.bookDataDirty) {
+        this.onBookDataDirtyChange();
         return;
       }
       if (

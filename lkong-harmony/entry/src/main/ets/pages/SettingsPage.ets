@@ -1,6 +1,6 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import { fileIo } from '@kit.CoreFileKit';
-import { ApiError, BlacklistUserItem } from '../model/Models';
+import { ApiError, BlacklistUserItem, ErrorKind } from '../model/Models';
 import { LkongApi } from '../network/LkongApi';
 import { BlocklistPrefs } from '../store/BlocklistPrefs';
 import { CookieStore } from '../store/CookieStore';
@@ -63,6 +63,8 @@ export struct SettingsPage {
   @State cacheSizeText: string = '计算中...';
   @State readingProgressCount: number = 0;
   @State clearingCache: boolean = false;
+  @State confirmAction: string = ''; // '' | 'clearCache' | 'clearDrafts' | 'clearSearchHistory' | 'clearReadingProgress' | 'resetForumOrder'
+  @State confirmBusy: boolean = false;
 
   @State showLogoutConfirm: boolean = false;
   @State loggingOut: boolean = false;
@@ -72,6 +74,9 @@ export struct SettingsPage {
   @State blockTab: number = 0; // 0: 云端黑名单, 1: 关键词屏蔽
   @State cloudBlacklist: BlacklistUserItem[] = [];
   @State blacklistLoading: boolean = false;
+  @State blacklistLoadingMore: boolean = false;
+  @State blacklistHasMore: boolean = false;
+  @State blacklistPage: number = 1;
   @State blacklistError: string = '';
   @State unblockingUid: number = 0;
   @State blockedKeywords: string[] = [];
@@ -87,6 +92,8 @@ export struct SettingsPage {
 
   private disappeared: boolean = false;
   private initialized: boolean = false;
+  private cacheBusy: boolean = false;
+  private blacklistSeq: number = 0;
 
   aboutToAppear(): void {
     this.init();
@@ -99,6 +106,11 @@ export struct SettingsPage {
   onSessionChange(): void {
     if (this.initialized && !this.disappeared) {
       this.refreshLoginState();
+      if (!this.loggedIn) {
+        this.cloudBlacklist = [];
+        this.blacklistHasMore = false;
+        this.blacklistPage = 1;
+      }
     }
   }
 
@@ -145,11 +157,30 @@ export struct SettingsPage {
     }
   }
 
+  private collectCacheDirs(): string[] {
+    const dirs: string[] = [];
+    const ctx = getHostContext(this.getUIContext());
+    if (ctx.cacheDir.length > 0) {
+      dirs.push(ctx.cacheDir);
+    }
+    try {
+      const appCtx = ctx.getApplicationContext();
+      if (appCtx !== undefined && appCtx !== null && appCtx.cacheDir.length > 0 && dirs.indexOf(appCtx.cacheDir) < 0) {
+        dirs.push(appCtx.cacheDir);
+      }
+    } catch (error) {
+      // 忽略获取 applicationContext 异常。
+    }
+    return dirs;
+  }
+
   private async scanCacheSize(): Promise<void> {
     try {
-      const ctx = getHostContext(this.getUIContext());
-      const cacheDir = ctx.cacheDir;
-      const total = await this.computeDirSize(cacheDir, 0);
+      const dirs = this.collectCacheDirs();
+      let total = 0;
+      for (const dir of dirs) {
+        total += await this.computeDirSize(dir, 0);
+      }
       if (!this.disappeared) {
         this.cacheSizeText = formatBytesSize(total);
       }
@@ -161,7 +192,7 @@ export struct SettingsPage {
   }
 
   private async computeDirSize(dirPath: string, depth: number): Promise<number> {
-    if (depth > 3) {
+    if (depth > 10) {
       return 0;
     }
     let total = 0;
@@ -186,36 +217,62 @@ export struct SettingsPage {
     return total;
   }
 
-  private async clearSandboxCache(): Promise<void> {
-    if (this.clearingCache) {
-      return;
+  private async clearDirRecursive(dirPath: string, depth: number): Promise<number> {
+    if (depth > 10) {
+      return 0;
     }
-    this.clearingCache = true;
+    let failedCount = 0;
     try {
-      const ctx = getHostContext(this.getUIContext());
-      const names = await fileIo.listFile(ctx.cacheDir);
+      const names = await fileIo.listFile(dirPath);
       for (const name of names) {
-        const fullPath = `${ctx.cacheDir}/${name}`;
+        const fullPath = `${dirPath}/${name}`;
         try {
           const st = await fileIo.stat(fullPath);
           if (st.isDirectory()) {
-            await fileIo.rmdir(fullPath);
+            failedCount += await this.clearDirRecursive(fullPath, depth + 1);
+            try {
+              await fileIo.rmdir(fullPath);
+            } catch (e) {
+              failedCount++;
+            }
           } else {
             await fileIo.unlink(fullPath);
           }
         } catch (e) {
-          // 忽略正在使用的缓存项。
+          failedCount++;
         }
+      }
+    } catch (error) {
+      failedCount++;
+    }
+    return failedCount;
+  }
+
+  private async clearSandboxCache(): Promise<void> {
+    if (this.clearingCache || this.cacheBusy) {
+      return;
+    }
+    this.cacheBusy = true;
+    this.clearingCache = true;
+    try {
+      const dirs = this.collectCacheDirs();
+      let failedCount = 0;
+      for (const dir of dirs) {
+        failedCount += await this.clearDirRecursive(dir, 0);
       }
       await this.scanCacheSize();
       if (!this.disappeared) {
-        showToast(this.getUIContext(), '应用缓存已清理');
+        showToast(
+          this.getUIContext(),
+          failedCount > 0 ? `应用缓存已清理（${failedCount} 项正在使用已跳过）` : '应用缓存已清理'
+        );
       }
     } catch (error) {
       if (!this.disappeared) {
         showToast(this.getUIContext(), '缓存清理失败，请稍后重试');
       }
     } finally {
+      this.cacheBusy = false;
       if (!this.disappeared) {
         this.clearingCache = false;
       }
@@ -251,32 +308,73 @@ export struct SettingsPage {
     this.blockedKeywords = BlocklistPrefs.getInstance().getKeywords();
     this.cloudBlacklist = BlocklistPrefs.getInstance().getBlockedUsers();
     this.blacklistError = '';
+    this.blacklistPage = 1;
+    this.blacklistHasMore = false;
     this.showBlockModal = true;
     if (this.loggedIn) {
-      this.loadCloudBlacklist();
+      this.loadCloudBlacklist(false);
     }
   }
 
-  private async loadCloudBlacklist(): Promise<void> {
-    if (!this.loggedIn || this.blacklistLoading) {
+  private async loadCloudBlacklist(loadMore: boolean = false): Promise<void> {
+    if (!this.loggedIn) {
       return;
     }
-    this.blacklistLoading = true;
-    this.blacklistError = '';
+    if (loadMore) {
+      if (this.blacklistLoading || this.blacklistLoadingMore || !this.blacklistHasMore) {
+        return;
+      }
+      this.blacklistLoadingMore = true;
+    } else {
+      this.blacklistLoading = true;
+      this.blacklistError = '';
+    }
+    const seq = this.blacklistSeq + 1;
+    this.blacklistSeq = seq;
+    const targetPage = loadMore ? this.blacklistPage + 1 : 1;
     try {
-      const list = await LkongApi.getInstance().getUserBlacklist(1);
-      if (this.disappeared) {
+      const list = await LkongApi.getInstance().getUserBlacklist(targetPage);
+      if (this.disappeared || this.blacklistSeq !== seq) {
         return;
       }
-      this.cloudBlacklist = list;
+      this.blacklistPage = targetPage;
+      let addedCount = 0;
+      if (loadMore) {
+        const seen = new Set<number>();
+        const merged: BlacklistUserItem[] = [];
+        for (const u of this.cloudBlacklist) {
+          merged.push(u);
+          seen.add(u.uid);
+        }
+        for (const u of list) {
+          if (!seen.has(u.uid)) {
+            seen.add(u.uid);
+            merged.push(u);
+            addedCount++;
+          }
+        }
+        this.cloudBlacklist = merged;
+      } else {
+        this.cloudBlacklist = list;
+        addedCount = list.length;
+      }
+      this.blacklistHasMore = list.length >= 20 && (!loadMore || addedCount > 0);
     } catch (error) {
-      if (this.disappeared) {
+      if (this.disappeared || this.blacklistSeq !== seq) {
         return;
       }
-      this.blacklistError = error instanceof ApiError ? error.message : '拉取云端黑名单失败';
+      if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        this.blacklistError = error.message;
+        showToast(this.getUIContext(), error.message);
+      } else if (loadMore) {
+        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '加载更多黑名单失败');
+      } else {
+        this.blacklistError = error instanceof ApiError ? error.message : '拉取云端黑名单失败';
+      }
     } finally {
-      if (!this.disappeared) {
+      if (!this.disappeared && this.blacklistSeq === seq) {
         this.blacklistLoading = false;
+        this.blacklistLoadingMore = false;
       }
     }
   }
@@ -325,6 +423,94 @@ export struct SettingsPage {
       showToast(this.getUIContext(), `已添加屏蔽词「${trimmed}」`);
     } else {
       showToast(this.getUIContext(), '该关键词已存在或已达上限（50 条）');
+    }
+  }
+
+  private confirmActionTitle(): string {
+    if (this.confirmAction === 'clearCache') {
+      return '清理应用缓存';
+    }
+    if (this.confirmAction === 'clearDrafts') {
+      return '清空本地草稿';
+    }
+    if (this.confirmAction === 'clearSearchHistory') {
+      return '清空搜索历史';
+    }
+    if (this.confirmAction === 'clearReadingProgress') {
+      return '清空阅读进度';
+    }
+    if (this.confirmAction === 'resetForumOrder') {
+      return '重置版块置顶排序';
+    }
+    return '确认操作';
+  }
+
+  private confirmActionMessage(): string {
+    if (this.confirmAction === 'clearCache') {
+      return `确定清理当前应用沙箱缓存（约 ${this.cacheSizeText}）吗？清理后图片与网页缓存将按需重新加载。`;
+    }
+    if (this.confirmAction === 'clearDrafts') {
+      return '确定清空全部未发送的发帖与回帖本地草稿吗？此操作不可撤销。';
+    }
+    if (this.confirmAction === 'clearSearchHistory') {
+      return '确定清空全部本地搜索记录吗？';
+    }
+    if (this.confirmAction === 'clearReadingProgress') {
+      return `确定清空全部 ${this.readingProgressCount} 条帖子阅读进度记录吗？`;
+    }
+    if (this.confirmAction === 'resetForumOrder') {
+      return '确定清除已保存的版块置顶与排序设置并恢复默认顺序吗？';
+    }
+    return '确定执行该操作吗？';
+  }
+
+  private async executeConfirmAction(): Promise<void> {
+    if (this.confirmBusy || this.confirmAction.length === 0) {
+      return;
+    }
+    const action = this.confirmAction;
+    this.confirmBusy = true;
+    try {
+      if (action === 'clearCache') {
+        this.confirmAction = '';
+        await this.clearSandboxCache();
+      } else if (action === 'clearDrafts') {
+        await DraftPrefs.getInstance().clearAll();
+        if (!this.disappeared) {
+          this.confirmAction = '';
+          showToast(this.getUIContext(), '本地草稿已清空');
+        }
+      } else if (action === 'clearSearchHistory') {
+        await ForumOrderPrefs.getInstance().clearSearchHistory();
+        if (!this.disappeared) {
+          this.confirmAction = '';
+          showToast(this.getUIContext(), '搜索历史已清空');
+        }
+      } else if (action === 'clearReadingProgress') {
+        await ReadingHistoryPrefs.getInstance().clearAll();
+        if (!this.disappeared) {
+          this.readingProgressCount = 0;
+          this.confirmAction = '';
+          showToast(this.getUIContext(), '帖子阅读进度已清空');
+        }
+      } else if (action === 'resetForumOrder') {
+        await ForumOrderPrefs.getInstance().resetOrder(true);
+        if (!this.disappeared) {
+          this.confirmAction = '';
+          showToast(this.getUIContext(), '版块置顶与排序已恢复默认');
+        }
+      } else if (!this.disappeared) {
+        this.confirmAction = '';
+      }
+    } catch (error) {
+      if (!this.disappeared) {
+        this.confirmAction = '';
+        showToast(this.getUIContext(), '操作失败，请稍后重试');
+      }
+    } finally {
+      if (!this.disappeared) {
+        this.confirmBusy = false;
+      }
     }
   }
 
@@ -578,9 +764,9 @@ export struct SettingsPage {
                     .height(30)
                     .backgroundColor(getTheme(this.isDark).surfaceMuted)
                     .fontColor(getTheme(this.isDark).textPrimary)
-                    .enabled(!this.clearingCache)
+                    .enabled(!this.clearingCache && !this.confirmBusy)
                     .onClick(() => {
-                      this.clearSandboxCache();
+                      this.confirmAction = 'clearCache';
                     })
                 }
                 .width('100%')
@@ -593,9 +779,7 @@ export struct SettingsPage {
                     .backgroundColor(getTheme(this.isDark).surfaceMuted)
                     .fontColor(getTheme(this.isDark).textPrimary)
                     .onClick(() => {
-                      DraftPrefs.getInstance().clearAll().then(() => {
-                        showToast(this.getUIContext(), '本地草稿已清空');
-                      });
+                      this.confirmAction = 'clearDrafts';
                     })
                   Button('清空搜索历史')
                     .fontSize(11)
@@ -604,9 +788,7 @@ export struct SettingsPage {
                     .backgroundColor(getTheme(this.isDark).surfaceMuted)
                     .fontColor(getTheme(this.isDark).textPrimary)
                     .onClick(() => {
-                      ForumOrderPrefs.getInstance().clearSearchHistory().then(() => {
-                        showToast(this.getUIContext(), '搜索历史已清空');
-                      });
+                      this.confirmAction = 'clearSearchHistory';
                     })
                 }
                 .width('100%')
@@ -619,10 +801,7 @@ export struct SettingsPage {
                     .backgroundColor(getTheme(this.isDark).surfaceMuted)
                     .fontColor(getTheme(this.isDark).textPrimary)
                     .onClick(() => {
-                      ReadingHistoryPrefs.getInstance().clearAll().then(() => {
-                        this.readingProgressCount = 0;
-                        showToast(this.getUIContext(), '帖子阅读进度已清空');
-                      });
+                      this.confirmAction = 'clearReadingProgress';
                     })
                   Button('重置版块置顶排序')
                     .fontSize(11)
@@ -631,9 +810,7 @@ export struct SettingsPage {
                     .backgroundColor(getTheme(this.isDark).surfaceMuted)
                     .fontColor(getTheme(this.isDark).textPrimary)
                     .onClick(() => {
-                      ForumOrderPrefs.getInstance().resetOrder(true).then(() => {
-                        showToast(this.getUIContext(), '版块置顶与排序已恢复默认');
-                      });
+                      this.confirmAction = 'resetForumOrder';
                     })
                 }
                 .width('100%')
@@ -709,43 +886,52 @@ export struct SettingsPage {
         // 退出登录确认弹窗
         if (this.showLogoutConfirm) {
           Column() {
-            Column({ space: 12 }) {
-              Text('退出并清除登录态')
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(getTheme(this.isDark).textPrimary)
-              Text('确定退出当前龙空账号并清除本机保存的会话 Cookie、未发送草稿与搜索历史吗？')
-                .fontSize(13)
-                .lineHeight(20)
-                .fontColor(getTheme(this.isDark).textSecondary)
-              Row({ space: 10 }) {
-                Button('取消')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                  .fontColor(getTheme(this.isDark).textSecondary)
-                  .enabled(!this.loggingOut)
-                  .onClick(() => {
-                    if (!this.loggingOut) {
-                      this.showLogoutConfirm = false;
-                    }
-                  })
-                Button(this.loggingOut ? '退出中...' : '确认退出')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).dangerBg)
-                  .fontColor(getTheme(this.isDark).dangerText)
-                  .enabled(!this.loggingOut)
-                  .onClick(() => {
-                    this.confirmLogout();
-                  })
+            Column() {
+              Scroll() {
+                Column({ space: 12 }) {
+                  Text('退出并清除登录态')
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(getTheme(this.isDark).textPrimary)
+                  Text('确定退出当前龙空账号并清除本机保存的会话 Cookie、未发送草稿与搜索历史吗？')
+                    .fontSize(13)
+                    .lineHeight(20)
+                    .fontColor(getTheme(this.isDark).textSecondary)
+                  Row({ space: 10 }) {
+                    Button('取消')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                      .enabled(!this.loggingOut)
+                      .onClick(() => {
+                        if (!this.loggingOut) {
+                          this.showLogoutConfirm = false;
+                        }
+                      })
+                    Button(this.loggingOut ? '退出中...' : '确认退出')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).dangerBg)
+                      .fontColor(getTheme(this.isDark).dangerText)
+                      .enabled(!this.loggingOut)
+                      .onClick(() => {
+                        this.confirmLogout();
+                      })
+                  }
+                  .width('100%')
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
               }
               .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('86%')
-            .constraintSize({ maxWidth: 400 })
+            .constraintSize({ maxWidth: 400, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
@@ -764,183 +950,276 @@ export struct SettingsPage {
           })
         }
 
+        // 本地数据操作二次确认弹窗
+        if (this.confirmAction.length > 0) {
+          Column() {
+            Column() {
+              Scroll() {
+                Column({ space: 12 }) {
+                  Text(this.confirmActionTitle())
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(getTheme(this.isDark).textPrimary)
+                  Text(this.confirmActionMessage())
+                    .fontSize(13)
+                    .lineHeight(20)
+                    .fontColor(getTheme(this.isDark).textSecondary)
+                  Row({ space: 10 }) {
+                    Button('取消')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                      .enabled(!this.confirmBusy)
+                      .onClick(() => {
+                        if (!this.confirmBusy) {
+                          this.confirmAction = '';
+                        }
+                      })
+                    Button(this.confirmBusy ? '处理中...' : '确认执行')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).dangerBg)
+                      .fontColor(getTheme(this.isDark).dangerText)
+                      .enabled(!this.confirmBusy)
+                      .onClick(() => {
+                        this.executeConfirmAction();
+                      })
+                  }
+                  .width('100%')
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+              }
+              .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
+            }
+            .width('86%')
+            .constraintSize({ maxWidth: 400, maxHeight: '86%' })
+            .padding(16)
+            .backgroundColor(getTheme(this.isDark).cardBg)
+            .borderRadius(14)
+            .alignItems(HorizontalAlign.Start)
+            .onClick(() => {
+            })
+          }
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#80000000')
+          .justifyContent(FlexAlign.Center)
+          .onClick(() => {
+            if (!this.confirmBusy) {
+              this.confirmAction = '';
+            }
+          })
+        }
+
         // 屏蔽与黑名单管理弹窗
         if (this.showBlockModal) {
           Column() {
-            Column({ space: 12 }) {
-              Row() {
-                Text('屏蔽与黑名单管理')
-                  .fontSize(16)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(getTheme(this.isDark).textPrimary)
-                Blank()
-                Text('关闭')
-                  .fontSize(13)
-                  .fontColor(getTheme(this.isDark).textSecondary)
-                  .onClick(() => {
-                    this.showBlockModal = false;
-                  })
-              }
-              .width('100%')
-
-              Row({ space: 8 }) {
-                Button(`云端黑名单 (${this.cloudBlacklist.length})`)
-                  .fontSize(12)
-                  .height(32)
-                  .layoutWeight(1)
-                  .backgroundColor(
-                    this.blockTab === 0 ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
-                  )
-                  .fontColor(this.blockTab === 0 ? Color.White : getTheme(this.isDark).textPrimary)
-                  .onClick(() => {
-                    this.blockTab = 0;
-                  })
-                Button(`本机屏蔽词 (${this.blockedKeywords.length})`)
-                  .fontSize(12)
-                  .height(32)
-                  .layoutWeight(1)
-                  .backgroundColor(
-                    this.blockTab === 1 ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
-                  )
-                  .fontColor(this.blockTab === 1 ? Color.White : getTheme(this.isDark).textPrimary)
-                  .onClick(() => {
-                    this.blockTab = 1;
-                  })
-              }
-              .width('100%')
-
-              if (this.blockTab === 0) {
-                if (!this.loggedIn) {
-                  Text('登录后可同步管理龙空官方云端黑名单。')
-                    .fontSize(13)
-                    .fontColor(getTheme(this.isDark).textMuted)
-                    .padding({ top: 12, bottom: 12 })
-                } else if (this.blacklistLoading) {
-                  Row({ space: 8 }) {
-                    LoadingProgress().width(22).height(22).color(getTheme(this.isDark).accent)
-                    Text('正在同步云端黑名单...').fontSize(12).fontColor(getTheme(this.isDark).textSecondary)
-                  }
-                  .padding({ top: 12, bottom: 12 })
-                } else if (this.blacklistError.length > 0) {
-                  Column({ space: 8 }) {
-                    Text(this.blacklistError).fontSize(12).fontColor(getTheme(this.isDark).dangerText)
-                    Button('重试')
-                      .fontSize(12)
-                      .height(30)
-                      .backgroundColor(getTheme(this.isDark).accentBg)
-                      .fontColor(getTheme(this.isDark).accent)
+            Column() {
+              Scroll() {
+                Column({ space: 12 }) {
+                  Row() {
+                    Text('屏蔽与黑名单管理')
+                      .fontSize(16)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(getTheme(this.isDark).textPrimary)
+                    Blank()
+                    Text('关闭')
+                      .fontSize(13)
+                      .fontColor(getTheme(this.isDark).textSecondary)
                       .onClick(() => {
-                        this.loadCloudBlacklist();
+                        this.showBlockModal = false;
                       })
                   }
-                } else if (this.cloudBlacklist.length === 0) {
-                  Text('当前云端黑名单为空。可在帖子楼层「更多」或用户主页将指定用户加入黑名单。')
-                    .fontSize(12)
-                    .lineHeight(18)
-                    .fontColor(getTheme(this.isDark).textMuted)
-                    .padding({ top: 8, bottom: 8 })
-                } else {
-                  List({ space: 8 }) {
-                    ForEach(this.cloudBlacklist, (u: BlacklistUserItem) => {
-                      ListItem() {
-                        Row({ space: 8 }) {
-                          Column({ space: 2 }) {
-                            Text(u.name.length > 0 ? u.name : `用户 #${u.uid}`)
-                              .fontSize(14)
-                              .fontWeight(FontWeight.Medium)
-                              .fontColor(getTheme(this.isDark).textPrimary)
-                            Text(`UID ${u.uid}${u.remark.length > 0 ? ` · ${u.remark}` : ''}`)
-                              .fontSize(11)
-                              .fontColor(getTheme(this.isDark).textMuted)
-                          }
-                          .layoutWeight(1)
-                          .alignItems(HorizontalAlign.Start)
+                  .width('100%')
 
-                          Button(this.unblockingUid === u.uid ? '移出中' : '移出')
-                            .fontSize(11)
-                            .height(28)
-                            .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                            .fontColor(getTheme(this.isDark).dangerText)
-                            .enabled(this.unblockingUid === 0)
-                            .onClick(() => {
-                              this.removeCloudBlacklistUser(u.uid, u.name);
-                            })
-                        }
-                        .width('100%')
-                        .padding(10)
-                        .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                        .borderRadius(8)
-                      }
-                    }, (u: BlacklistUserItem) => `bl_u_${u.uid}_${this.unblockingUid}`)
+                  Row({ space: 8 }) {
+                    Button(`云端黑名单 (${this.cloudBlacklist.length})`)
+                      .fontSize(12)
+                      .height(32)
+                      .layoutWeight(1)
+                      .backgroundColor(
+                        this.blockTab === 0 ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
+                      )
+                      .fontColor(this.blockTab === 0 ? Color.White : getTheme(this.isDark).textPrimary)
+                      .onClick(() => {
+                        this.blockTab = 0;
+                      })
+                    Button(`本机屏蔽词 (${this.blockedKeywords.length})`)
+                      .fontSize(12)
+                      .height(32)
+                      .layoutWeight(1)
+                      .backgroundColor(
+                        this.blockTab === 1 ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
+                      )
+                      .fontColor(this.blockTab === 1 ? Color.White : getTheme(this.isDark).textPrimary)
+                      .onClick(() => {
+                        this.blockTab = 1;
+                      })
                   }
                   .width('100%')
-                  .constraintSize({ maxHeight: 240 })
-                }
-              } else {
-                Row({ space: 8 }) {
-                  TextInput({
-                    placeholder: '输入屏蔽关键词（不区分大小写）',
-                    text: this.keywordInput
-                  })
-                    .height(38)
-                    .fontSize(13)
-                    .fontColor(getTheme(this.isDark).textPrimary)
-                    .placeholderColor(getTheme(this.isDark).textMuted)
-                    .backgroundColor(getTheme(this.isDark).inputBg)
-                    .layoutWeight(1)
-                    .onChange((val: string) => {
-                      this.keywordInput = val;
-                    })
-                    .onSubmit(() => {
-                      this.addBlockedKeyword();
-                    })
-                  Button('添加')
-                    .fontSize(12)
-                    .height(38)
-                    .backgroundColor(getTheme(this.isDark).accentSolid)
-                    .fontColor(Color.White)
-                    .onClick(() => {
-                      this.addBlockedKeyword();
-                    })
-                }
-                .width('100%')
 
-                if (this.blockedKeywords.length === 0) {
-                  Text('添加屏蔽词后，命中关键词的帖子标题将在版块/热帖/搜索中自动隐藏，楼层将自动折叠。')
-                    .fontSize(12)
-                    .lineHeight(18)
-                    .fontColor(getTheme(this.isDark).textMuted)
-                } else {
-                  Scroll() {
-                    Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
-                      ForEach(this.blockedKeywords, (kw: string) => {
-                        Row({ space: 4 }) {
-                          Text(kw)
-                            .fontSize(12)
-                            .fontColor(getTheme(this.isDark).textPrimary)
-                            .maxLines(1)
-                          Text('×')
-                            .fontSize(13)
-                            .fontColor(getTheme(this.isDark).dangerText)
-                            .padding({ left: 4 })
-                            .onClick(() => {
-                              BlocklistPrefs.getInstance().removeKeyword(kw);
-                            })
+                  if (this.blockTab === 0) {
+                    if (!this.loggedIn) {
+                      Text('登录后可同步管理龙空官方云端黑名单。')
+                        .fontSize(13)
+                        .fontColor(getTheme(this.isDark).textMuted)
+                        .padding({ top: 12, bottom: 12 })
+                    } else if (this.blacklistLoading) {
+                      Row({ space: 8 }) {
+                        LoadingProgress().width(22).height(22).color(getTheme(this.isDark).accent)
+                        Text('正在同步云端黑名单...').fontSize(12).fontColor(getTheme(this.isDark).textSecondary)
+                      }
+                      .padding({ top: 12, bottom: 12 })
+                    } else if (this.blacklistError.length > 0) {
+                      Column({ space: 8 }) {
+                        Text(this.blacklistError).fontSize(12).fontColor(getTheme(this.isDark).dangerText)
+                        Button('重试')
+                          .fontSize(12)
+                          .height(30)
+                          .backgroundColor(getTheme(this.isDark).accentBg)
+                          .fontColor(getTheme(this.isDark).accent)
+                          .onClick(() => {
+                            this.loadCloudBlacklist(false);
+                          })
+                      }
+                    } else if (this.cloudBlacklist.length === 0) {
+                      Text('当前云端黑名单为空。可在帖子楼层「更多」或用户主页将指定用户加入黑名单。')
+                        .fontSize(12)
+                        .lineHeight(18)
+                        .fontColor(getTheme(this.isDark).textMuted)
+                        .padding({ top: 8, bottom: 8 })
+                    } else {
+                      List({ space: 8 }) {
+                        ForEach(this.cloudBlacklist, (u: BlacklistUserItem) => {
+                          ListItem() {
+                            Row({ space: 8 }) {
+                              Column({ space: 2 }) {
+                                Text(u.name.length > 0 ? u.name : `用户 #${u.uid}`)
+                                  .fontSize(14)
+                                  .fontWeight(FontWeight.Medium)
+                                  .fontColor(getTheme(this.isDark).textPrimary)
+                                Text(`UID ${u.uid}${u.remark.length > 0 ? ` · ${u.remark}` : ''}`)
+                                  .fontSize(11)
+                                  .fontColor(getTheme(this.isDark).textMuted)
+                              }
+                              .layoutWeight(1)
+                              .alignItems(HorizontalAlign.Start)
+
+                              Button(this.unblockingUid === u.uid ? '移出中' : '移出')
+                                .fontSize(11)
+                                .height(28)
+                                .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                                .fontColor(getTheme(this.isDark).dangerText)
+                                .enabled(this.unblockingUid === 0)
+                                .onClick(() => {
+                                  this.removeCloudBlacklistUser(u.uid, u.name);
+                                })
+                            }
+                            .width('100%')
+                            .padding(10)
+                            .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                            .borderRadius(8)
+                          }
+                        }, (u: BlacklistUserItem) =>
+                          `${this.isDark ? 'd' : 'l'}_bl_u_${u.uid}_${this.unblockingUid === u.uid ? '1' : '0'}_${this.unblockingUid === 0 ? '0' : '1'}`
+                        )
+
+                        if (this.blacklistHasMore) {
+                          ListItem() {
+                            Button(this.blacklistLoadingMore ? '加载中...' : '加载更多黑名单')
+                              .fontSize(12)
+                              .height(32)
+                              .width('100%')
+                              .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                              .fontColor(getTheme(this.isDark).accent)
+                              .enabled(!this.blacklistLoadingMore)
+                              .onClick(() => {
+                                this.loadCloudBlacklist(true);
+                              })
+                          }
                         }
-                        .padding({ left: 10, right: 8, top: 5, bottom: 5 })
-                        .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                        .borderRadius(14)
-                      }, (kw: string) => `bkw_${kw}`)
+                      }
+                      .width('100%')
+                      .constraintSize({ maxHeight: 240 })
+                    }
+                  } else {
+                    Row({ space: 8 }) {
+                      TextInput({
+                        placeholder: '输入屏蔽关键词（不区分大小写）',
+                        text: this.keywordInput
+                      })
+                        .height(38)
+                        .fontSize(13)
+                        .fontColor(getTheme(this.isDark).textPrimary)
+                        .placeholderColor(getTheme(this.isDark).textMuted)
+                        .backgroundColor(getTheme(this.isDark).inputBg)
+                        .layoutWeight(1)
+                        .onChange((val: string) => {
+                          this.keywordInput = val;
+                        })
+                        .onSubmit(() => {
+                          this.addBlockedKeyword();
+                        })
+                      Button('添加')
+                        .fontSize(12)
+                        .height(38)
+                        .backgroundColor(getTheme(this.isDark).accentSolid)
+                        .fontColor(Color.White)
+                        .onClick(() => {
+                          this.addBlockedKeyword();
+                        })
                     }
                     .width('100%')
+
+                    if (this.blockedKeywords.length === 0) {
+                      Text('添加屏蔽词后，命中关键词的帖子标题将在版块/热帖/搜索中自动隐藏，楼层将自动折叠。')
+                        .fontSize(12)
+                        .lineHeight(18)
+                        .fontColor(getTheme(this.isDark).textMuted)
+                    } else {
+                      Scroll() {
+                        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
+                          ForEach(this.blockedKeywords, (kw: string) => {
+                            Row({ space: 4 }) {
+                              Text(kw)
+                                .fontSize(12)
+                                .fontColor(getTheme(this.isDark).textPrimary)
+                                .maxLines(1)
+                              Text('×')
+                                .fontSize(13)
+                                .fontColor(getTheme(this.isDark).dangerText)
+                                .padding({ left: 4 })
+                                .onClick(() => {
+                                  BlocklistPrefs.getInstance().removeKeyword(kw);
+                                })
+                            }
+                            .padding({ left: 10, right: 8, top: 5, bottom: 5 })
+                            .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                            .borderRadius(14)
+                          }, (kw: string) => `${this.isDark ? 'd' : 'l'}_bkw_${kw}`)
+                        }
+                        .width('100%')
+                      }
+                      .width('100%')
+                      .constraintSize({ maxHeight: 180 })
+                    }
                   }
-                  .width('100%')
-                  .constraintSize({ maxHeight: 180 })
                 }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
               }
+              .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('88%')
-            .constraintSize({ maxWidth: 440 })
+            .constraintSize({ maxWidth: 440, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
@@ -962,12 +1241,22 @@ export struct SettingsPage {
     }
     .hideTitleBar(true)
     .onShown(() => {
-      if (this.initialized) {
-        this.refreshLoginState();
-        this.readingProgressCount = ReadingHistoryPrefs.getInstance().getCount();
+      if (!this.initialized || this.disappeared) {
+        return;
       }
+      this.refreshLoginState();
+      this.readingProgressCount = ReadingHistoryPrefs.getInstance().getCount();
+      this.blockedKeywords = BlocklistPrefs.getInstance().getKeywords();
+      this.cloudBlacklist = BlocklistPrefs.getInstance().getBlockedUsers();
+      this.scanCacheSize();
     })
     .onBackPressed(() => {
+      if (this.confirmAction.length > 0) {
+        if (!this.confirmBusy) {
+          this.confirmAction = '';
+        }
+        return true;
+      }
       if (this.showLogoutConfirm) {
         if (!this.loggingOut) {
           this.showLogoutConfirm = false;

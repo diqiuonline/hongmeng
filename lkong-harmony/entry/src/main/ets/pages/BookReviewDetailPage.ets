@@ -14,6 +14,14 @@ import { PaginationBar } from '../components/PaginationBar';
 import { PostCard } from '../components/PostCard';
 import { StateView } from '../components/StateView';
 import {
+  KEY_BLOCKLIST_SEQ,
+  KEY_BOOK_DATA_DIRTY,
+  KEY_SESSION_EPOCH,
+  KEY_THREAD_REFRESH_PID,
+  KEY_THREAD_REFRESH_SEQ,
+  KEY_THREAD_REFRESH_TID
+} from '../utils/AppConfig';
+import {
   AppNavigator,
   BookDetailRouteParams,
   BookReviewDetailRouteParams,
@@ -21,10 +29,11 @@ import {
   Routes,
   UserProfileRouteParams
 } from '../utils/AppRouter';
-import { extractImagesFromPosts } from '../utils/ContentUtils';
+import { BlocklistPrefs } from '../store/BlocklistPrefs';
+import { extractImagesFromPosts, renderPostContent } from '../utils/ContentUtils';
 import { formatTime } from '../utils/TimeUtils';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
-import { getHostContext, showToast } from '../utils/UiUtils';
+import { formatReviewStarScore, getHostContext, showToast } from '../utils/UiUtils';
 
 const POSTS_PER_PAGE: number = 20;
 
@@ -51,15 +60,72 @@ export struct BookReviewDetailPage {
   @State previewIndex: number = 0;
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
+  @StorageProp(KEY_BLOCKLIST_SEQ) blocklistSeq: number = 0;
+  @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChange') sessionEpoch: number = 0;
+  @StorageProp(KEY_THREAD_REFRESH_SEQ) @Watch('onThreadRefreshChange') threadRefreshSeq: number = 0;
+  @StorageProp(KEY_BOOK_DATA_DIRTY) @Watch('onBookDataDirtyChange') bookDataDirty: boolean = false;
 
+  private listScroller: Scroller = new Scroller();
   private pendingPid: string = '';
   private readyHandled: boolean = false;
   private bootstrapped: boolean = false;
   private disappeared: boolean = false;
   private requestSeq: number = 0;
+  private selfDirtyBump: boolean = false;
+  private handledRefreshSeq: number = 0;
 
   aboutToDisappear(): void {
     this.disappeared = true;
+  }
+
+  private getReplyThreadId(): number {
+    return this.detail !== null && this.detail.review.tid > 0 ? this.detail.review.tid : this.rid;
+  }
+
+  onSessionEpochChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    this.loadPage(1, false, this.pendingPid);
+  }
+
+  onBookDataDirtyChange(): void {
+    if (!this.bootstrapped || this.disappeared || !this.bookDataDirty) {
+      return;
+    }
+    if (this.selfDirtyBump) {
+      this.selfDirtyBump = false;
+      return;
+    }
+    AppStorage.setOrCreate(KEY_BOOK_DATA_DIRTY, false);
+    this.loadPage(this.page, true);
+  }
+
+  onThreadRefreshChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    this.consumeThreadRefreshIfMatched();
+  }
+
+  private consumeThreadRefreshIfMatched(): boolean {
+    if (this.threadRefreshSeq <= 0 || this.threadRefreshSeq === this.handledRefreshSeq) {
+      return false;
+    }
+    const refreshTid = AppStorage.get<number>(KEY_THREAD_REFRESH_TID);
+    const targetTid = this.getReplyThreadId();
+    if (refreshTid === undefined || (refreshTid !== targetTid && refreshTid !== this.rid)) {
+      return false;
+    }
+    this.handledRefreshSeq = this.threadRefreshSeq;
+    const refreshPid = AppStorage.get<string>(KEY_THREAD_REFRESH_PID);
+    const pid = refreshPid === undefined ? '' : refreshPid;
+    if (pid.length > 0) {
+      this.pendingPid = pid;
+      this.highlightPid = pid;
+    }
+    this.loadPage(this.page, true, pid);
+    return true;
   }
 
   private async bootstrap(): Promise<void> {
@@ -98,8 +164,29 @@ export struct BookReviewDetailPage {
       this.detail = data;
       const resolved = targetPid.length > 0 && data.resolvedPage > 0 ? data.resolvedPage : safePage;
       this.page = resolved;
-      this.hasMore = data.posts.length >= POSTS_PER_PAGE;
+      const totalExpected = data.review.replies > 0 ? data.review.replies + 1 : 0;
+      const totalPages = totalExpected > 0 ? Math.max(1, Math.ceil(totalExpected / POSTS_PER_PAGE)) : 0;
+      this.hasMore = totalPages > 0 ? resolved < totalPages : data.posts.length >= POSTS_PER_PAGE;
       this.pendingPid = '';
+      if (targetPid.length > 0) {
+        let hitIdx = -1;
+        for (let i = 0; i < data.posts.length; i++) {
+          if (data.posts[i].pid === targetPid) {
+            hitIdx = i;
+            break;
+          }
+        }
+        if (hitIdx >= 0) {
+          const scrollIdx = hitIdx + 1;
+          setTimeout(() => {
+            if (!this.disappeared) {
+              this.listScroller.scrollToIndex(scrollIdx, false);
+            }
+          }, 50);
+        }
+      } else if (!fromPull) {
+        this.listScroller.scrollToIndex(0, false);
+      }
     } catch (error) {
       if (!shouldContinue()) {
         return;
@@ -131,6 +218,7 @@ export struct BookReviewDetailPage {
       return;
     }
     const cur = this.detail;
+    const wasUp = cur.review.likedUp;
     this.liking = true;
     try {
       const res = isDislike
@@ -139,6 +227,9 @@ export struct BookReviewDetailPage {
       if (this.disappeared) {
         return;
       }
+      const nextLikes = isDislike
+        ? (res.likes >= 0 ? res.likes : (wasUp && !res.up ? Math.max(0, cur.review.likes - 1) : cur.review.likes))
+        : (res.likes >= 0 ? res.likes : cur.review.likes);
       this.detail = {
         review: {
           rid: cur.review.rid,
@@ -153,7 +244,7 @@ export struct BookReviewDetailPage {
           dateline: cur.review.dateline,
           lastPostTime: cur.review.lastPostTime,
           replies: cur.review.replies,
-          likes: res.likes >= 0 ? res.likes : cur.review.likes,
+          likes: nextLikes,
           likedUp: res.up,
           likedDown: res.down,
           gems: cur.review.gems,
@@ -168,11 +259,18 @@ export struct BookReviewDetailPage {
         resolvedPage: cur.resolvedPage,
         posts: cur.posts
       };
+      this.selfDirtyBump = true;
+      AppStorage.setOrCreate(KEY_BOOK_DATA_DIRTY, true);
     } catch (error) {
       if (this.disappeared) {
         return;
       }
-      showToast(this.getUIContext(), error instanceof ApiError ? error.message : '操作失败，请重试');
+      if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        showToast(this.getUIContext(), error.message);
+        AppNavigator.getInstance().push(Routes.LOGIN);
+      } else {
+        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '操作失败，请重试');
+      }
     } finally {
       if (!this.disappeared) {
         this.liking = false;
@@ -247,6 +345,21 @@ export struct BookReviewDetailPage {
     this.showImageViewer = true;
   }
 
+  private jumpToQuotePid(quotePid: string): void {
+    if (quotePid.length === 0 || this.detail === null) {
+      return;
+    }
+    for (let i = 0; i < this.detail.posts.length; i++) {
+      if (this.detail.posts[i].pid === quotePid) {
+        this.highlightPid = quotePid;
+        this.listScroller.scrollToIndex(i + 1, true);
+        return;
+      }
+    }
+    this.highlightPid = quotePid;
+    this.loadPage(this.page, false, quotePid);
+  }
+
   build() {
     NavDestination() {
       Stack() {
@@ -314,7 +427,7 @@ export struct BookReviewDetailPage {
             .justifyContent(FlexAlign.Center)
           } else {
             Refresh({ refreshing: $$this.refreshing }) {
-              List({ space: 10 }) {
+              List({ space: 10, scroller: this.listScroller }) {
                 ListItem() {
                   Column({ space: 8 }) {
                     if (this.detail.book.bid > 0 && this.detail.book.title.length > 0) {
@@ -347,6 +460,23 @@ export struct BookReviewDetailPage {
                     }
 
                     Row({ space: 8 }) {
+                      if (formatReviewStarScore(this.detail.review.score).length > 0) {
+                        Text(formatReviewStarScore(this.detail.review.score))
+                          .fontSize(11)
+                          .fontColor(getTheme(this.isDark).bannerText)
+                          .backgroundColor(getTheme(this.isDark).bannerBg)
+                          .borderRadius(4)
+                          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                      }
+                      if (this.detail.review.gems > 0) {
+                        Text(`龙粮 ${this.detail.review.gems}`)
+                          .fontSize(11)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(Color.White)
+                          .backgroundColor('#F5600E')
+                          .borderRadius(4)
+                          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                      }
                       Button(`赞 ${this.detail.review.likes}`)
                         .fontSize(12)
                         .height(30)
@@ -391,6 +521,7 @@ export struct BookReviewDetailPage {
                       floor: post.floor,
                       authorName: post.authorName,
                       authorId: post.authorId,
+                      authorAvatarUrl: post.authorAvatarUrl,
                       postTime: formatTime(post.postTime),
                       contentHtml: post.contentHtml,
                       isAuthor: post.isAuthor,
@@ -401,6 +532,10 @@ export struct BookReviewDetailPage {
                       quoteContentHtml: post.quote !== null ? post.quote.contentHtml : '',
                       rates: post.rates,
                       longjing: post.longjing,
+                      blockReason: BlocklistPrefs.getInstance().getPostBlockReason(
+                        post.authorId,
+                        renderPostContent(post.contentHtml)
+                      ),
                       isHighlighted: this.highlightPid.length > 0 && post.pid === this.highlightPid,
                       canReply: this.detail !== null && !this.detail.isLocked,
                       canEdit: false,
@@ -415,12 +550,17 @@ export struct BookReviewDetailPage {
                       onAuthorClick: (uid: number, name: string) => {
                         this.openUserProfile(uid, name);
                       },
+                      onQuoteJump: (quotePid: string) => {
+                        this.jumpToQuotePid(quotePid);
+                      },
                       onReplyClick: (pid: string, floor: string, author: string, summary: string) => {
                         this.openReply(pid, floor, author, summary);
                       }
                     })
                   }
-                }, (post: PostItem, index: number) => `${this.isDark ? 'd' : 'l'}_brp_${this.page}_${post.pid}_${index}_${post.longjing}`)
+                }, (post: PostItem, index: number) =>
+                  `${this.isDark ? 'd' : 'l'}_brp_${this.page}_${post.pid.length > 0 ? post.pid : `i${index}`}_${post.longjing}_${this.highlightPid === post.pid ? '1' : '0'}_${this.blocklistSeq}`
+                )
               }
               .width('100%')
               .height('100%')
@@ -512,8 +652,13 @@ export struct BookReviewDetailPage {
       if (!this.bootstrapped) {
         return;
       }
+      if (this.consumeThreadRefreshIfMatched()) {
+        return;
+      }
       if (this.needLogin && CookieStore.getInstance().hasCookie()) {
         this.loadPage(this.page, false, this.pendingPid);
+      } else if (this.bookDataDirty) {
+        this.onBookDataDirtyChange();
       }
     })
     .onBackPressed(() => {

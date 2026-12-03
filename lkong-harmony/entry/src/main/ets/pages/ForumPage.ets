@@ -16,7 +16,7 @@ import { HotThreadCard } from '../components/HotThreadCard';
 import { PaginationBar } from '../components/PaginationBar';
 import { StateView } from '../components/StateView';
 import { ThreadRow } from '../components/ThreadRow';
-import { KEY_BLOCKLIST_SEQ, KEY_FORUM_REFRESH_FID } from '../utils/AppConfig';
+import { KEY_BLOCKLIST_SEQ, KEY_FORUM_REFRESH_FID, KEY_SESSION_EPOCH } from '../utils/AppConfig';
 import {
   AppNavigator,
   ComposeRouteParams,
@@ -51,7 +51,8 @@ struct ForumThreadTabView {
   @Prop @Watch('onActiveChange') isActive: boolean = false;
   @Prop @Watch('onRefreshSignal') refreshSignal: number = 0;
   @Prop @Watch('onResetPageSignal') resetPageSignal: number = 0;
-  @Prop topThreads: TopThreadItem[] = [];
+  @Prop @Watch('onAuthRecoverSignal') authRecoverSignal: number = 0;
+  @Prop @Watch('onTopThreadsChange') topThreads: TopThreadItem[] = [];
   onForumMetaLoaded: (forumName: string, info: ForumDetailInfo | null, tops: TopThreadItem[]) => void = () => {
   };
   onOpenThread: (tid: number, title: string) => void = () => {
@@ -71,6 +72,7 @@ struct ForumThreadTabView {
   @State errorMessage: string = '';
   @State needLogin: boolean = false;
   @State topExpanded: boolean = true;
+  @State filteredTopThreads: TopThreadItem[] = [];
 
   @StorageProp(KEY_IS_DARK) @Watch('onThemeChange') isDark: boolean = false;
   @StorageProp(KEY_BLOCKLIST_SEQ) @Watch('onBlocklistChange') blocklistSeq: number = 0;
@@ -83,6 +85,7 @@ struct ForumThreadTabView {
   private requestSeq: number = 0;
 
   aboutToAppear(): void {
+    this.syncFilteredTops(this.topThreads);
     if (this.isActive && this.fid > 0) {
       this.loadPage(1, false);
     }
@@ -97,6 +100,10 @@ struct ForumThreadTabView {
   }
 
   onBlocklistChange(): void {
+    this.applyFilterAndSync(this.rawThreads);
+  }
+
+  onTopThreadsChange(): void {
     this.applyFilterAndSync(this.rawThreads);
   }
 
@@ -120,10 +127,43 @@ struct ForumThreadTabView {
     }
   }
 
-  private applyFilterAndSync(source: ThreadSummary[]): void {
+  onAuthRecoverSignal(): void {
+    if (this.isActive && this.needLogin && CookieStore.getInstance().hasCookie() && this.fid > 0) {
+      this.loadPage(this.page, false);
+    }
+  }
+
+  private syncFilteredTops(topSource: TopThreadItem[]): TopThreadItem[] {
+    if (topSource.length === 0) {
+      this.filteredTopThreads = [];
+      return [];
+    }
     const prefs = BlocklistPrefs.getInstance();
+    const list: TopThreadItem[] = [];
+    for (const top of topSource) {
+      if (!prefs.matchBlockedKeyword(top.title)) {
+        list.push(top);
+      }
+    }
+    this.filteredTopThreads = list;
+    return list;
+  }
+
+  private applyFilterAndSync(source: ThreadSummary[], explicitTops?: TopThreadItem[]): void {
+    const prefs = BlocklistPrefs.getInstance();
+    const topSource = explicitTops !== undefined ? explicitTops : this.topThreads;
+    const filteredTops = this.syncFilteredTops(topSource);
+    const topIds: Set<number> = new Set<number>();
+    if (this.action.length === 0 && this.page === 1) {
+      for (const top of filteredTops) {
+        topIds.add(top.tid);
+      }
+    }
     const visible: ThreadSummary[] = [];
     for (const item of source) {
+      if (topIds.has(item.tid)) {
+        continue;
+      }
       if (!prefs.isThreadBlocked(item.authorId, item.title)) {
         visible.push(item);
       }
@@ -164,7 +204,7 @@ struct ForumThreadTabView {
       }
       this.page = safePage;
       this.rawThreads = data.threads;
-      this.applyFilterAndSync(data.threads);
+      this.applyFilterAndSync(data.threads, useFullQuery ? data.topThreads : undefined);
       this.hasMore = data.threads.length > 0;
       this.loadedOnce = true;
       try {
@@ -238,13 +278,15 @@ struct ForumThreadTabView {
         .justifyContent(FlexAlign.Center)
       } else {
         Refresh({ refreshing: $$this.refreshing }) {
-          if (this.visibleCount === 0 && (this.action.length > 0 || this.page > 1 || this.topThreads.length === 0)) {
+          if (this.visibleCount === 0 && (this.action.length > 0 || this.page > 1 || this.filteredTopThreads.length === 0)) {
             Column() {
               StateView({
                 title: this.emptyTitle,
                 message: this.page > 1
                   ? '当前页没有更多帖子，可点击下方按钮返回上一页。'
-                  : '这个版块当前筛选下没有可显示的帖子。'
+                  : (this.rawThreads.length > 0
+                    ? '本页帖子均已被屏蔽规则隐藏，可翻看下一页。'
+                    : '这个版块当前筛选下没有可显示的帖子。')
               })
             }
             .width('100%')
@@ -252,11 +294,11 @@ struct ForumThreadTabView {
             .justifyContent(FlexAlign.Center)
           } else {
             List({ space: 10, scroller: this.listScroller }) {
-              if (this.action.length === 0 && this.page === 1 && this.topThreads.length > 0) {
+              if (this.action.length === 0 && this.page === 1 && this.filteredTopThreads.length > 0) {
                 ListItem() {
                   Column({ space: 6 }) {
                     Row() {
-                      Text(`版块置顶 (${this.topThreads.length})`)
+                      Text(`版块置顶 (${this.filteredTopThreads.length})`)
                         .fontSize(12)
                         .fontWeight(FontWeight.Bold)
                         .fontColor(getTheme(this.isDark).accent)
@@ -271,7 +313,7 @@ struct ForumThreadTabView {
                     .width('100%')
 
                     if (this.topExpanded) {
-                      ForEach(this.topThreads, (top: TopThreadItem) => {
+                      ForEach(this.filteredTopThreads, (top: TopThreadItem) => {
                         Row({ space: 6 }) {
                           Text('置顶')
                             .fontSize(10)
@@ -326,7 +368,7 @@ struct ForumThreadTabView {
                   })
                 }
               }, (thread: ThreadSummary) =>
-                `${this.isDark ? 'd' : 'l'}_${this.action}_${this.page}_${thread.tid}_${thread.replyCount}_${thread.highlight}`
+                `${this.isDark ? 'd' : 'l'}_${this.action}_${this.page}_${thread.tid}_${thread.title}_${thread.replyCount}_${thread.viewCount}_${thread.isDigest}_${thread.highlight}_${thread.isLocked}`
               )
             }
             .width('100%')
@@ -341,7 +383,7 @@ struct ForumThreadTabView {
           this.loadPage(this.page, true);
         })
 
-        if (this.visibleCount > 0 || this.page > 1) {
+        if (this.visibleCount > 0 || this.page > 1 || (this.rawThreads.length > 0 && this.hasMore)) {
           PaginationBar({
             page: this.page,
             hasMore: this.hasMore,
@@ -383,6 +425,7 @@ export struct ForumPage {
   @State activeTab: number = 0;
   @State refreshSignal: number = 0;
   @State resetPageSignal: number = 0;
+  @State authRecoverSignal: number = 0;
 
   @State hotThreads: HotThread[] = [];
   @State hotLoaded: boolean = false;
@@ -397,6 +440,7 @@ export struct ForumPage {
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
   @StorageProp(KEY_BLOCKLIST_SEQ) @Watch('onBlocklistChange') blocklistSeq: number = 0;
+  @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChange') sessionEpoch: number = 0;
 
   private rawHotThreads: HotThread[] = [];
   private jumpSubmitCallback: ((targetPage: number) => void) | null = null;
@@ -413,6 +457,17 @@ export struct ForumPage {
   onBlocklistChange(): void {
     if (this.rawHotThreads.length > 0) {
       this.hotThreads = this.filterHotThreads(this.rawHotThreads);
+    }
+  }
+
+  onSessionEpochChange(): void {
+    if (!this.bootstrapped) {
+      return;
+    }
+    this.hotLoaded = false;
+    this.resetPageSignal = this.resetPageSignal + 1;
+    if (this.activeTab === 1) {
+      this.loadHotThreads(false);
     }
   }
 
@@ -561,7 +616,7 @@ export struct ForumPage {
   }
 
   private applyTabChange(index: number): void {
-    if (index < 0 || index > 3) {
+    if (index < 0 || index > 3 || this.activeTab === index) {
       return;
     }
     this.activeTab = index;
@@ -791,6 +846,14 @@ export struct ForumPage {
 
                 Column({ space: 2 }) {
                   Row({ space: 6 }) {
+                    if (this.forumInfo.official) {
+                      Text('官方')
+                        .fontSize(10)
+                        .fontColor(Color.White)
+                        .backgroundColor('#1890FF')
+                        .borderRadius(4)
+                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                    }
                     Text(`关注 ${this.forumInfo.followers}`)
                       .fontSize(11)
                       .fontColor(getTheme(this.isDark).textSecondary)
@@ -869,7 +932,7 @@ export struct ForumPage {
           .width('100%')
           .padding({ left: 16, right: 16, bottom: 10 })
 
-          Tabs({ barPosition: BarPosition.Start, index: 0, controller: this.tabsController }) {
+          Tabs({ barPosition: BarPosition.Start, index: this.activeTab, controller: this.tabsController }) {
             TabContent() {
               ForumThreadTabView({
                 fid: this.fid,
@@ -878,6 +941,7 @@ export struct ForumPage {
                 isActive: this.bootstrapped && this.activeTab === 0,
                 refreshSignal: this.refreshSignal,
                 resetPageSignal: this.resetPageSignal,
+                authRecoverSignal: this.authRecoverSignal,
                 topThreads: this.topThreads,
                 onForumMetaLoaded: (name: string, info: ForumDetailInfo | null, tops: TopThreadItem[]) => {
                   this.handleForumMetaLoaded(name, info, tops);
@@ -913,6 +977,7 @@ export struct ForumPage {
                 isActive: this.bootstrapped && this.activeTab === 2,
                 refreshSignal: this.refreshSignal,
                 resetPageSignal: this.resetPageSignal,
+                authRecoverSignal: this.authRecoverSignal,
                 topThreads: [],
                 onForumMetaLoaded: (name: string, info: ForumDetailInfo | null, tops: TopThreadItem[]) => {
                   this.handleForumMetaLoaded(name, info, tops);
@@ -940,6 +1005,7 @@ export struct ForumPage {
                 isActive: this.bootstrapped && this.activeTab === 3,
                 refreshSignal: this.refreshSignal,
                 resetPageSignal: this.resetPageSignal,
+                authRecoverSignal: this.authRecoverSignal,
                 topThreads: [],
                 onForumMetaLoaded: (name: string, info: ForumDetailInfo | null, tops: TopThreadItem[]) => {
                   this.handleForumMetaLoaded(name, info, tops);
@@ -1088,10 +1154,12 @@ export struct ForumPage {
         }
         return;
       }
-      if (this.activeTab === 1 && this.hotNeedLogin && CookieStore.getInstance().hasCookie()) {
-        this.loadHotThreads(false);
-      } else if (CookieStore.getInstance().hasCookie()) {
-        // 登录返回后若当前 tab 处于未登录态，则允许用户或自动刷新
+      if (CookieStore.getInstance().hasCookie()) {
+        if (this.activeTab === 1 && this.hotNeedLogin) {
+          this.loadHotThreads(false);
+        } else if (this.activeTab !== 1) {
+          this.authRecoverSignal = this.authRecoverSignal + 1;
+        }
       }
     })
     .onBackPressed(() => {

@@ -69,11 +69,29 @@ export function getAppVersionName(): string {
 }
 
 /**
- * 个人资产 userCount.gems 原始值为 0.01 龙晶单位，按官网规则除以 100 保留 1 位小数。
+ * 个人资产 userCount.gems 原始值为 0.01 龙晶单位，按官网规则除以 100 保留 1 位小数，支持负数展示。
  */
 export function formatGems(rawGems: number): string {
-  const safe = isFinite(rawGems) && rawGems > 0 ? rawGems : 0;
+  const safe = isFinite(rawGems) ? rawGems : 0;
   return (safe / 100).toFixed(1);
+}
+
+/**
+ * 书籍均分与书评星级格式化：明确区分 0~100 均分与 1~5 星级两个量纲。
+ */
+export function formatBookAvgScore(score: number): string {
+  if (!isFinite(score) || score <= 0) {
+    return '暂无评分';
+  }
+  return `${(score / 10).toFixed(1)} 分`;
+}
+
+export function formatReviewStarScore(score: number): string {
+  if (!isFinite(score) || score <= 0) {
+    return '';
+  }
+  const stars = Math.min(5, Math.max(1, Math.round(score)));
+  return `${stars} 星`;
 }
 
 /**
