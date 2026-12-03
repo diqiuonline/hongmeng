@@ -16,35 +16,44 @@ export async function pickImageUris(maxCount: number): Promise<string[]> {
   options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
   options.maxSelectNumber = safeCount;
   const picker = new photoAccessHelper.PhotoViewPicker();
-  const result = await picker.select(options);
-  if (result === undefined || result === null || result.photoUris === undefined) {
-    return [];
-  }
-  const uris: string[] = [];
-  for (const uri of result.photoUris) {
-    if (uri.length > 0) {
-      uris.push(uri);
+  try {
+    const result = await picker.select(options);
+    if (result === undefined || result === null || result.photoUris === undefined) {
+      return [];
     }
+    const uris: string[] = [];
+    for (const uri of result.photoUris) {
+      if (uri.length > 0) {
+        uris.push(uri);
+      }
+    }
+    return uris;
+  } catch (error) {
+    throw new ApiError(ErrorKind.UNKNOWN, '打开系统相册失败，请重试。');
   }
-  return uris;
 }
 
 /**
- * 异步循环读取文件完整字节，避免单次 readSync 截断及阻塞 UI 线程。
+ * 异步循环读取文件完整字节，循环外复用分块缓冲以降低内存分配。
  */
 async function readAllBytesAsync(fd: number, expectedSize: number): Promise<ArrayBuffer> {
   const result = new Uint8Array(expectedSize);
+  const chunk = new ArrayBuffer(READ_CHUNK_SIZE);
+  const chunkView = new Uint8Array(chunk);
   let offset = 0;
-  while (offset < expectedSize) {
-    const remaining = expectedSize - offset;
-    const chunkLen = remaining < READ_CHUNK_SIZE ? remaining : READ_CHUNK_SIZE;
-    const chunk = new ArrayBuffer(chunkLen);
-    const readBytes = await fileIo.read(fd, chunk, { offset: offset, length: chunkLen });
-    if (readBytes <= 0) {
-      break;
+  try {
+    while (offset < expectedSize) {
+      const remaining = expectedSize - offset;
+      const chunkLen = remaining < READ_CHUNK_SIZE ? remaining : READ_CHUNK_SIZE;
+      const readBytes = await fileIo.read(fd, chunk, { offset: offset, length: chunkLen });
+      if (readBytes <= 0) {
+        break;
+      }
+      result.set(chunkView.subarray(0, readBytes), offset);
+      offset += readBytes;
     }
-    result.set(new Uint8Array(chunk, 0, readBytes), offset);
-    offset += readBytes;
+  } catch (error) {
+    throw new ApiError(ErrorKind.UNKNOWN, '读取图片内容失败，请重试。');
   }
   if (offset === expectedSize) {
     return result.buffer;
@@ -92,8 +101,12 @@ export async function prepareAndUploadImage(
       );
     }
 
-    // 直接基于内存 ArrayBuffer 创建 ImageSource，彻底规避 FD 已到 EOF 的问题。
-    imageSource = image.createImageSource(effectiveBuffer);
+    // 直接基于内存 ArrayBuffer 创建 ImageSource，彻底规避 FD 已到 EOF 的问题，并校验空返回值
+    const createdSource = image.createImageSource(effectiveBuffer);
+    if (createdSource === undefined || createdSource === null) {
+      throw new ApiError(ErrorKind.PARSE, '图片解码失败，暂不支持该图片格式。');
+    }
+    imageSource = createdSource;
     const info = await imageSource.getImageInfo();
     const origW = info.size.width;
     const origH = info.size.height;
@@ -122,11 +135,37 @@ export async function prepareAndUploadImage(
       : {};
     pixelMap = await imageSource.createPixelMap(decodeOpts);
     packer = image.createImagePacker();
-    const packOpts: image.PackingOption = {
-      format: 'image/jpeg',
-      quality: 85
-    };
-    const packedBuffer = await packer.packToData(pixelMap, packOpts);
+    let packedBuffer: ArrayBuffer | null = null;
+    let packedFileName = 'upload.jpg';
+    let packedContentType = 'image/jpeg';
+
+    // 需压缩的透明 PNG/WebP 优先尝试 WebP 保留 Alpha 透明通道，失败再回退 JPEG
+    if (spec.ext === 'png' || spec.ext === 'webp') {
+      try {
+        const webpOpts: image.PackingOption = {
+          format: 'image/webp',
+          quality: 85
+        };
+        const webpBuf = await packer.packToData(pixelMap, webpOpts);
+        if (webpBuf.byteLength > 0) {
+          packedBuffer = webpBuf;
+          packedFileName = 'upload.webp';
+          packedContentType = 'image/webp';
+        }
+      } catch (webpErr) {
+        packedBuffer = null;
+      }
+    }
+
+    if (packedBuffer === null) {
+      const packOpts: image.PackingOption = {
+        format: 'image/jpeg',
+        quality: 85
+      };
+      packedBuffer = await packer.packToData(pixelMap, packOpts);
+      packedFileName = 'upload.jpg';
+      packedContentType = 'image/jpeg';
+    }
 
     // 若非 HEIC/HEIF 且尺寸未超限，且重编码后反而变大，则回退原图上传
     if (!spec.isHeif && maxDim <= MAX_IMAGE_DIMENSION && packedBuffer.byteLength >= effectiveBuffer.byteLength) {
@@ -140,8 +179,8 @@ export async function prepareAndUploadImage(
 
     return await LkongApi.getInstance().uploadImageBytes(
       packedBuffer,
-      'upload.jpg',
-      'image/jpeg',
+      packedFileName,
+      packedContentType,
       shouldContinue
     );
   } catch (error) {
@@ -150,21 +189,21 @@ export async function prepareAndUploadImage(
     }
     throw new ApiError(ErrorKind.UNKNOWN, '图片处理或上传失败，请重试。');
   } finally {
-    if (packer !== null) {
+    if (packer !== null && packer !== undefined) {
       try {
         await packer.release();
       } catch (releaseErr) {
         // 忽略释放异常。
       }
     }
-    if (pixelMap !== null) {
+    if (pixelMap !== null && pixelMap !== undefined) {
       try {
         await pixelMap.release();
       } catch (releaseErr) {
         // 忽略释放异常。
       }
     }
-    if (imageSource !== null) {
+    if (imageSource !== null && imageSource !== undefined) {
       try {
         await imageSource.release();
       } catch (releaseErr) {

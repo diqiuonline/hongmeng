@@ -1,4 +1,5 @@
 import { LengthMetrics } from '@kit.ArkUI';
+import { inputMethod } from '@kit.IMEKit';
 import {
   ApiError,
   BookSummary,
@@ -14,7 +15,7 @@ import { CookieStore } from '../store/CookieStore';
 import { DisplayPrefs } from '../store/DisplayPrefs';
 import { ForumOrderPrefs } from '../store/ForumOrderPrefs';
 import { StateView } from '../components/StateView';
-import { KEY_BLOCKLIST_SEQ, KEY_USER_FOLLOW_SEQ } from '../utils/AppConfig';
+import { KEY_BLOCKLIST_SEQ, KEY_SESSION_EPOCH, KEY_USER_FOLLOW_SEQ } from '../utils/AppConfig';
 import {
   AppNavigator,
   BookDetailRouteParams,
@@ -26,7 +27,7 @@ import {
 import { safeAvatarInitial, splitHighlightText } from '../utils/AvatarUtils';
 import { formatTime, formatWordCount } from '../utils/TimeUtils';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
-import { getHostContext, showToast } from '../utils/UiUtils';
+import { formatBookAvgScore, getHostContext, showToast } from '../utils/UiUtils';
 
 class SearchTabType {
   static readonly THREAD: string = 'thread';
@@ -109,11 +110,16 @@ export struct SearchPage {
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
   @StorageProp(KEY_BLOCKLIST_SEQ) @Watch('onBlocklistChange') blocklistSeq: number = 0;
+  @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChange') sessionEpoch: number = 0;
+  @StorageProp(KEY_USER_FOLLOW_SEQ) @Watch('onUserFollowSeqChange') userFollowSeq: number = 0;
 
   private rawThreadResults: SearchThreadItem[] = [];
+  private threadScroller: Scroller = new Scroller();
   private bootstrapped: boolean = false;
   private disappeared: boolean = false;
   private requestSeq: number = 0;
+  private selfFollowBump: boolean = false;
+  private userFollowDirty: boolean = false;
 
   aboutToAppear(): void {
     this.bootstrap();
@@ -127,6 +133,45 @@ export struct SearchPage {
     if (this.rawThreadResults.length > 0) {
       this.threadResults = this.filterThreads(this.rawThreadResults);
     }
+  }
+
+  onSessionEpochChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    this.requestSeq = this.requestSeq + 1;
+    if (this.hasSearched && this.submittedKeyword.length > 0) {
+      this.executeSearch(this.submittedKeyword, false);
+    }
+  }
+
+  onUserFollowSeqChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    if (this.selfFollowBump) {
+      this.selfFollowBump = false;
+      return;
+    }
+    if (this.hasSearched && this.submittedKeyword.length > 0) {
+      this.userFollowDirty = true;
+    }
+  }
+
+  private hideKeyboard(): void {
+    try {
+      if (canIUse('SystemCapability.MiscServices.InputMethodFramework')) {
+        inputMethod.getController().stopInputSession().catch(() => {
+        });
+      }
+    } catch (error) {
+      // 忽略收起键盘异常。
+    }
+  }
+
+  private isSelfUid(uid: number): boolean {
+    const me = LkongApi.getInstance().getCachedCurrentUser();
+    return me !== null && me.uid > 0 && me.uid === uid;
   }
 
   private filterThreads(items: SearchThreadItem[]): SearchThreadItem[] {
@@ -179,6 +224,7 @@ export struct SearchPage {
       showToast(this.getUIContext(), '请输入搜索关键词');
       return;
     }
+    this.hideKeyboard();
     this.executeSearch(trimmed, true);
   }
 
@@ -282,13 +328,14 @@ export struct SearchPage {
       return;
     }
     const seqSnapshot = this.requestSeq;
+    const prevCursor = this.searchAfter;
     this.loadingMore = true;
     const shouldContinue = (): boolean => !this.disappeared && this.requestSeq === seqSnapshot;
     try {
       const res = await LkongApi.getInstance().searchThreads(
         this.submittedKeyword,
         this.sort,
-        this.searchAfter,
+        prevCursor,
         shouldContinue
       );
       if (!shouldContinue()) {
@@ -308,8 +355,9 @@ export struct SearchPage {
       }
       this.rawThreadResults = merged;
       this.threadResults = this.filterThreads(merged);
+      const cursorUnchanged = res.searchAfter === prevCursor;
       this.searchAfter = res.searchAfter;
-      this.hasMore = res.hasMore && res.searchAfter.length > 0;
+      this.hasMore = res.hasMore && res.searchAfter.length > 0 && !cursorUnchanged;
     } catch (error) {
       if (!shouldContinue()) {
         return;
@@ -414,6 +462,7 @@ export struct SearchPage {
           }
         }
         this.userResults = nextList;
+        this.selfFollowBump = true;
         const prevSeq = AppStorage.get<number>(KEY_USER_FOLLOW_SEQ);
         AppStorage.setOrCreate(KEY_USER_FOLLOW_SEQ, (prevSeq === undefined ? 0 : prevSeq) + 1);
         showToast(this.getUIContext(), nextFollow ? `已关注 ${user.name}` : `已取消关注 ${user.name}`);
@@ -498,7 +547,7 @@ export struct SearchPage {
 
   private isResultEmpty(): boolean {
     if (this.searchType === SearchTabType.THREAD) {
-      return this.threadResults.length === 0;
+      return this.threadResults.length === 0 && !this.hasMore;
     }
     if (this.searchType === SearchTabType.FORUM) {
       return this.forumResults.length === 0;
@@ -744,112 +793,127 @@ export struct SearchPage {
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
         } else if (this.searchType === SearchTabType.THREAD) {
-          List({ space: 10 }) {
-            ForEach(this.threadResults, (item: SearchThreadItem) => {
-              ListItem() {
-                Column({ space: 6 }) {
-                  Text() {
-                    ForEach(splitHighlightText(item.rawTitle), (seg: HighlightSegment, sIdx: number) => {
-                      Span(seg.text)
-                        .fontSize(15)
-                        .fontWeight(seg.highlight ? FontWeight.Bold : FontWeight.Medium)
-                        .fontColor(
-                          seg.highlight
-                            ? getTheme(this.isDark).highlightText
-                            : getTheme(this.isDark).textPrimary
-                        )
-                    }, (seg: HighlightSegment, sIdx: number) =>
-                      `${this.isDark ? 'd' : 'l'}_${this.submittedKeyword}_${item.tid}_${sIdx}_${seg.highlight ? 'h' : 'n'}_${seg.text}`
-                    )
-                  }
-                  .width('100%')
-                  .maxLines(2)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.threadResults.length === 0 && this.hasMore) {
+            Column() {
+              StateView({
+                title: '本页结果已屏蔽隐藏',
+                message: '当前批次匹配内容已按屏蔽规则隐藏，可继续加载后续结果。',
+                actionText: this.loadingMore ? '加载中...' : '加载更多',
+                onAction: () => {
+                  this.loadMoreThreads();
+                }
+              })
+            }
+            .layoutWeight(1)
+            .justifyContent(FlexAlign.Center)
+          } else {
+            List({ space: 10, scroller: this.threadScroller }) {
+              ForEach(this.threadResults, (item: SearchThreadItem) => {
+                ListItem() {
+                  Column({ space: 6 }) {
+                    Text() {
+                      ForEach(splitHighlightText(item.rawTitle), (seg: HighlightSegment, sIdx: number) => {
+                        Span(seg.text)
+                          .fontSize(15)
+                          .fontWeight(seg.highlight ? FontWeight.Bold : FontWeight.Medium)
+                          .fontColor(
+                            seg.highlight
+                              ? getTheme(this.isDark).highlightText
+                              : getTheme(this.isDark).textPrimary
+                          )
+                      }, (seg: HighlightSegment, sIdx: number) =>
+                        `${this.isDark ? 'd' : 'l'}_${this.submittedKeyword}_${item.tid}_${sIdx}_${seg.highlight ? 'h' : 'n'}_${seg.text}`
+                      )
+                    }
+                    .width('100%')
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-                  Row({ space: 8 }) {
-                    if (item.authorName.length > 0) {
-                      Text(item.authorName)
+                    Row({ space: 8 }) {
+                      if (item.authorName.length > 0) {
+                        Text(item.authorName)
+                          .fontSize(12)
+                          .fontColor(
+                            item.authorId > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary
+                          )
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .constraintSize({ maxWidth: 110 })
+                          .onClick(() => {
+                            this.openUserProfile(item.authorId, item.authorName);
+                          })
+                      }
+                      if (item.forumName.length > 0) {
+                        Text(item.forumName)
+                          .fontSize(11)
+                          .fontColor(item.fid > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary)
+                          .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                          .borderRadius(4)
+                          .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .constraintSize({ maxWidth: 96 })
+                          .onClick(() => {
+                            if (item.fid > 0) {
+                              this.openForum(item.fid, item.forumName);
+                            }
+                          })
+                      }
+                      Text(`回 ${item.replyCount}`)
                         .fontSize(12)
-                        .fontColor(
-                          item.authorId > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary
-                        )
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .constraintSize({ maxWidth: 110 })
-                        .onClick(() => {
-                          this.openUserProfile(item.authorId, item.authorName);
-                        })
+                        .fontColor(getTheme(this.isDark).textMuted)
+                      Text(`阅 ${item.viewCount}`)
+                        .fontSize(12)
+                        .fontColor(getTheme(this.isDark).textMuted)
+                      Blank()
+                      Text(formatTime(item.dateline))
+                        .fontSize(12)
+                        .fontColor(getTheme(this.isDark).textMuted)
                     }
-                    if (item.forumName.length > 0) {
-                      Text(item.forumName)
-                        .fontSize(11)
-                        .fontColor(item.fid > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary)
-                        .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                        .borderRadius(4)
-                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .constraintSize({ maxWidth: 96 })
-                        .onClick(() => {
-                          if (item.fid > 0) {
-                            this.openForum(item.fid, item.forumName);
-                          }
-                        })
-                    }
-                    Text(`回 ${item.replyCount}`)
-                      .fontSize(12)
-                      .fontColor(getTheme(this.isDark).textMuted)
-                    Text(`阅 ${item.viewCount}`)
-                      .fontSize(12)
-                      .fontColor(getTheme(this.isDark).textMuted)
-                    Blank()
-                    Text(formatTime(item.dateline))
-                      .fontSize(12)
-                      .fontColor(getTheme(this.isDark).textMuted)
+                    .width('100%')
                   }
                   .width('100%')
+                  .padding(14)
+                  .backgroundColor(getTheme(this.isDark).cardBg)
+                  .borderRadius(12)
+                  .alignItems(HorizontalAlign.Start)
+                  .onClick(() => {
+                    this.openThread(item.tid, item.plainTitle);
+                  })
+                }
+              }, (item: SearchThreadItem) => `${this.isDark ? 'd' : 'l'}_st_${this.submittedKeyword}_${item.tid}_${item.rawTitle}`)
+
+              ListItem() {
+                Column() {
+                  if (this.hasMore) {
+                    Button(this.loadingMore ? '正在加载更多...' : '加载更多')
+                      .fontSize(13)
+                      .height(36)
+                      .width('100%')
+                      .backgroundColor(getTheme(this.isDark).accentBg)
+                      .fontColor(getTheme(this.isDark).accent)
+                      .enabled(!this.loadingMore)
+                      .onClick(() => {
+                        this.loadMoreThreads();
+                      })
+                  } else {
+                    Text('已经到底了')
+                      .fontSize(12)
+                      .fontColor(getTheme(this.isDark).textMuted)
+                      .padding({ top: 8, bottom: 8 })
+                  }
                 }
                 .width('100%')
-                .padding(14)
-                .backgroundColor(getTheme(this.isDark).cardBg)
-                .borderRadius(12)
-                .alignItems(HorizontalAlign.Start)
-                .onClick(() => {
-                  this.openThread(item.tid, item.plainTitle);
-                })
+                .alignItems(HorizontalAlign.Center)
               }
-            }, (item: SearchThreadItem) => `${this.isDark ? 'd' : 'l'}_st_${this.submittedKeyword}_${item.tid}_${item.rawTitle}`)
-
-            ListItem() {
-              Column() {
-                if (this.hasMore) {
-                  Button(this.loadingMore ? '正在加载更多...' : '加载更多')
-                    .fontSize(13)
-                    .height(36)
-                    .width('100%')
-                    .backgroundColor(getTheme(this.isDark).accentBg)
-                    .fontColor(getTheme(this.isDark).accent)
-                    .enabled(!this.loadingMore)
-                    .onClick(() => {
-                      this.loadMoreThreads();
-                    })
-                } else {
-                  Text('已经到底了')
-                    .fontSize(12)
-                    .fontColor(getTheme(this.isDark).textMuted)
-                    .padding({ top: 8, bottom: 8 })
-                }
-              }
-              .width('100%')
-              .alignItems(HorizontalAlign.Center)
             }
+            .layoutWeight(1)
+            .padding({ left: 16, right: 16, bottom: 16 })
+            .scrollBar(BarState.Auto)
+            .onReachEnd(() => {
+              this.loadMoreThreads();
+            })
           }
-          .layoutWeight(1)
-          .padding({ left: 16, right: 16, bottom: 16 })
-          .scrollBar(BarState.Auto)
-          .onReachEnd(() => {
-            this.loadMoreThreads();
-          })
         } else if (this.searchType === SearchTabType.FORUM) {
           List({ space: 10 }) {
             ForEach(this.forumResults, (forum: SearchForumItem) => {
@@ -899,7 +963,7 @@ export struct SearchPage {
                 })
               }
             }, (forum: SearchForumItem) =>
-              `${this.isDark ? 'd' : 'l'}_sf_${forum.fid}_${forum.isFollow ? '1' : '0'}_${this.togglingForumFid}`
+              `${this.isDark ? 'd' : 'l'}_sf_${forum.fid}_${forum.isFollow ? '1' : '0'}_${this.togglingForumFid === forum.fid ? '1' : '0'}`
             )
           }
           .layoutWeight(1)
@@ -940,21 +1004,23 @@ export struct SearchPage {
                   .layoutWeight(1)
                   .alignItems(HorizontalAlign.Start)
 
-                  Button(
-                    this.togglingUserUid === user.uid
-                      ? '处理中'
-                      : (user.isFollow ? '已关注' : '+ 关注')
-                  )
-                    .fontSize(11)
-                    .height(28)
-                    .backgroundColor(
-                      user.isFollow ? getTheme(this.isDark).surfaceMuted : getTheme(this.isDark).accentSolid
+                  if (!this.isSelfUid(user.uid)) {
+                    Button(
+                      this.togglingUserUid === user.uid
+                        ? '处理中'
+                        : (user.isFollow ? '已关注' : '+ 关注')
                     )
-                    .fontColor(user.isFollow ? getTheme(this.isDark).textPrimary : Color.White)
-                    .enabled(this.togglingUserUid === 0)
-                    .onClick(() => {
-                      this.toggleUserFollow(user);
-                    })
+                      .fontSize(11)
+                      .height(28)
+                      .backgroundColor(
+                        user.isFollow ? getTheme(this.isDark).surfaceMuted : getTheme(this.isDark).accentSolid
+                      )
+                      .fontColor(user.isFollow ? getTheme(this.isDark).textPrimary : Color.White)
+                      .enabled(this.togglingUserUid === 0)
+                      .onClick(() => {
+                        this.toggleUserFollow(user);
+                      })
+                  }
                 }
                 .width('100%')
                 .padding(14)
@@ -965,7 +1031,7 @@ export struct SearchPage {
                 })
               }
             }, (user: SearchUserItem) =>
-              `${this.isDark ? 'd' : 'l'}_su_${user.uid}_${user.isFollow ? '1' : '0'}_${this.togglingUserUid}`
+              `${this.isDark ? 'd' : 'l'}_su_${user.uid}_${user.isFollow ? '1' : '0'}_${this.togglingUserUid === user.uid ? '1' : '0'}`
             )
           }
           .layoutWeight(1)
@@ -992,7 +1058,7 @@ export struct SearchPage {
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                       if (book.score > 0) {
-                        Text(`${(book.score / 10).toFixed(1)} 分`)
+                        Text(formatBookAvgScore(book.score))
                           .fontSize(11)
                           .fontWeight(FontWeight.Bold)
                           .fontColor(getTheme(this.isDark).accent)
@@ -1019,6 +1085,21 @@ export struct SearchPage {
                       }
                     }
 
+                    if (book.tags.length > 0) {
+                      Flex({ wrap: FlexWrap.Wrap }) {
+                        ForEach(book.tags.slice(0, 4), (tag: string, tIdx: number) => {
+                          Text(tag)
+                            .fontSize(10)
+                            .fontColor(getTheme(this.isDark).textSecondary)
+                            .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                            .borderRadius(4)
+                            .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                            .margin({ right: 5, bottom: 3 })
+                        }, (tag: string, tIdx: number) => `sb_tag_${book.bid}_${tIdx}_${tag}`)
+                      }
+                      .width('100%')
+                    }
+
                     if (book.intro.length > 0) {
                       Text(book.intro)
                         .fontSize(12)
@@ -1038,7 +1119,7 @@ export struct SearchPage {
                   this.openBookDetail(book);
                 })
               }
-            }, (book: BookSummary) => `${this.isDark ? 'd' : 'l'}_sb_${book.bid}`)
+            }, (book: BookSummary) => `${this.isDark ? 'd' : 'l'}_sb_${book.bid}_${book.score}`)
           }
           .layoutWeight(1)
           .padding({ left: 16, right: 16, bottom: 16 })
@@ -1056,6 +1137,13 @@ export struct SearchPage {
       }
       if (this.needLogin && CookieStore.getInstance().hasCookie() && this.submittedKeyword.length > 0) {
         this.executeSearch(this.submittedKeyword, false);
+        return;
+      }
+      if (this.userFollowDirty) {
+        this.userFollowDirty = false;
+        if (this.hasSearched && this.submittedKeyword.length > 0 && CookieStore.getInstance().hasCookie()) {
+          this.executeSearch(this.submittedKeyword, false);
+        }
       }
     })
   }

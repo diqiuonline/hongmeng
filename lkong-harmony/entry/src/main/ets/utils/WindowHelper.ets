@@ -14,6 +14,9 @@ export class WindowHelper {
 
   setMainWindow(win: window.Window | null): void {
     this.mainWindow = win;
+    if (win === null) {
+      this.overlayDepth = 0;
+    }
   }
 
   applyThemeSystemBar(isDark: boolean): void {

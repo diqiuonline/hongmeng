@@ -3,7 +3,7 @@ import { LkongApi } from '../network/LkongApi';
 import { CookieStore } from '../store/CookieStore';
 import { DisplayPrefs } from '../store/DisplayPrefs';
 import { StateView } from '../components/StateView';
-import { KEY_SESSION_EPOCH } from '../utils/AppConfig';
+import { KEY_FAVORITES_DIRTY, KEY_SESSION_EPOCH } from '../utils/AppConfig';
 import { AppNavigator, FavoriteDetailRouteParams, Routes } from '../utils/AppRouter';
 import { formatTime } from '../utils/TimeUtils';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
@@ -32,6 +32,7 @@ export struct FavoritesPage {
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
   @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChange') sessionEpoch: number = 0;
+  @StorageProp(KEY_FAVORITES_DIRTY) @Watch('onFavoritesDirtyChange') favoritesDirty: boolean = false;
 
   private hasLoadedOnce: boolean = false;
   private disappeared: boolean = false;
@@ -54,6 +55,16 @@ export struct FavoritesPage {
     this.errorMessage = '';
     this.needLogin = false;
     this.loadGroups(false, false);
+  }
+
+  onFavoritesDirtyChange(): void {
+    if (!this.hasLoadedOnce || this.disappeared || !this.favoritesDirty) {
+      return;
+    }
+    if (CookieStore.getInstance().hasCookie() && !this.fetching) {
+      AppStorage.setOrCreate(KEY_FAVORITES_DIRTY, false);
+      this.loadGroups(true, false);
+    }
   }
 
   private async bootstrap(): Promise<void> {
@@ -186,6 +197,7 @@ export struct FavoritesPage {
         showToast(this.getUIContext(), '收藏夹已更新');
       }
       this.showGroupModal = false;
+      AppStorage.setOrCreate(KEY_FAVORITES_DIRTY, true);
       await this.loadGroups(true, false);
     } catch (error) {
       if (this.disappeared) {
@@ -222,6 +234,7 @@ export struct FavoritesPage {
         return;
       }
       this.deleteTarget = null;
+      AppStorage.setOrCreate(KEY_FAVORITES_DIRTY, true);
       showToast(this.getUIContext(), '收藏夹已删除');
       await this.loadGroups(true, false);
     } catch (error) {
@@ -427,99 +440,107 @@ export struct FavoritesPage {
 
         if (this.showGroupModal) {
           Column() {
-            Column({ space: 12 }) {
-              Text(this.editingGroupId === 0 ? '新建云端收藏夹' : '编辑收藏夹')
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(getTheme(this.isDark).textPrimary)
+            Column() {
+              Scroll() {
+                Column({ space: 12 }) {
+                  Text(this.editingGroupId === 0 ? '新建云端收藏夹' : '编辑收藏夹')
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(getTheme(this.isDark).textPrimary)
 
-              TextInput({
-                placeholder: '收藏夹名称（必填）',
-                text: this.formTitle
-              })
-                .height(40)
-                .fontSize(14)
-                .fontColor(getTheme(this.isDark).textPrimary)
-                .placeholderColor(getTheme(this.isDark).textMuted)
-                .backgroundColor(getTheme(this.isDark).inputBg)
-                .onChange((value: string) => {
-                  this.formTitle = value;
-                })
-
-              TextInput({
-                placeholder: '简介（选填）',
-                text: this.formDesc
-              })
-                .height(40)
-                .fontSize(14)
-                .fontColor(getTheme(this.isDark).textPrimary)
-                .placeholderColor(getTheme(this.isDark).textMuted)
-                .backgroundColor(getTheme(this.isDark).inputBg)
-                .onChange((value: string) => {
-                  this.formDesc = value;
-                })
-
-              Row({ space: 8 }) {
-                Text('可见性：')
-                  .fontSize(13)
-                  .fontColor(getTheme(this.isDark).textSecondary)
-                Button('公开')
-                  .fontSize(12)
-                  .height(30)
-                  .backgroundColor(
-                    this.formPublic ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
-                  )
-                  .fontColor(this.formPublic ? Color.White : getTheme(this.isDark).textPrimary)
-                  .onClick(() => {
-                    this.formPublic = true;
+                  TextInput({
+                    placeholder: '收藏夹名称（必填）',
+                    text: this.formTitle
                   })
-                Button('私密')
-                  .fontSize(12)
-                  .height(30)
-                  .backgroundColor(
-                    !this.formPublic ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
-                  )
-                  .fontColor(!this.formPublic ? Color.White : getTheme(this.isDark).textPrimary)
-                  .onClick(() => {
-                    this.formPublic = false;
+                    .height(40)
+                    .fontSize(14)
+                    .fontColor(getTheme(this.isDark).textPrimary)
+                    .placeholderColor(getTheme(this.isDark).textMuted)
+                    .backgroundColor(getTheme(this.isDark).inputBg)
+                    .onChange((value: string) => {
+                      this.formTitle = value;
+                    })
+
+                  TextInput({
+                    placeholder: '简介（选填）',
+                    text: this.formDesc
                   })
+                    .height(40)
+                    .fontSize(14)
+                    .fontColor(getTheme(this.isDark).textPrimary)
+                    .placeholderColor(getTheme(this.isDark).textMuted)
+                    .backgroundColor(getTheme(this.isDark).inputBg)
+                    .onChange((value: string) => {
+                      this.formDesc = value;
+                    })
+
+                  Row({ space: 8 }) {
+                    Text('可见性：')
+                      .fontSize(13)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                    Button('公开')
+                      .fontSize(12)
+                      .height(30)
+                      .backgroundColor(
+                        this.formPublic ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
+                      )
+                      .fontColor(this.formPublic ? Color.White : getTheme(this.isDark).textPrimary)
+                      .onClick(() => {
+                        this.formPublic = true;
+                      })
+                    Button('私密')
+                      .fontSize(12)
+                      .height(30)
+                      .backgroundColor(
+                        !this.formPublic ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
+                      )
+                      .fontColor(!this.formPublic ? Color.White : getTheme(this.isDark).textPrimary)
+                      .onClick(() => {
+                        this.formPublic = false;
+                      })
+                  }
+                  .width('100%')
+
+                  Row({ space: 10 }) {
+                    Button('取消')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                      .enabled(!this.submitting)
+                      .onClick(() => {
+                        if (!this.submitting) {
+                          this.showGroupModal = false;
+                        }
+                      })
+                    Button(this.submitting ? '提交中...' : '保存')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(
+                        this.submitting ? getTheme(this.isDark).disabledBtnBg : getTheme(this.isDark).accentSolid
+                      )
+                      .fontColor(this.submitting ? getTheme(this.isDark).disabledBtnText : Color.White)
+                      .enabled(!this.submitting)
+                      .onClick(() => {
+                        this.submitGroupForm();
+                      })
+                  }
+                  .width('100%')
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
               }
               .width('100%')
-
-              Row({ space: 10 }) {
-                Button('取消')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                  .fontColor(getTheme(this.isDark).textSecondary)
-                  .enabled(!this.submitting)
-                  .onClick(() => {
-                    if (!this.submitting) {
-                      this.showGroupModal = false;
-                    }
-                  })
-                Button(this.submitting ? '提交中...' : '保存')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(
-                    this.submitting ? getTheme(this.isDark).disabledBtnBg : getTheme(this.isDark).accentSolid
-                  )
-                  .fontColor(this.submitting ? getTheme(this.isDark).disabledBtnText : Color.White)
-                  .enabled(!this.submitting)
-                  .onClick(() => {
-                    this.submitGroupForm();
-                  })
-              }
-              .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('86%')
-            .constraintSize({ maxWidth: 420 })
+            .constraintSize({ maxWidth: 420, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
-            .alignItems(HorizontalAlign.Start)
             .onClick(() => {
             })
           }
@@ -536,48 +557,56 @@ export struct FavoritesPage {
 
         if (this.deleteTarget !== null) {
           Column() {
-            Column({ space: 12 }) {
-              Text('删除收藏夹')
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(getTheme(this.isDark).textPrimary)
-              Text(`确认删除云端收藏夹「${this.deleteTarget.title}」吗？该操作不可撤销。`)
-                .fontSize(13)
-                .fontColor(getTheme(this.isDark).textSecondary)
-                .lineHeight(20)
+            Column() {
+              Scroll() {
+                Column({ space: 12 }) {
+                  Text('删除收藏夹')
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(getTheme(this.isDark).textPrimary)
+                  Text(`确认删除云端收藏夹「${this.deleteTarget.title}」吗？该操作不可撤销。`)
+                    .fontSize(13)
+                    .fontColor(getTheme(this.isDark).textSecondary)
+                    .lineHeight(20)
 
-              Row({ space: 10 }) {
-                Button('取消')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                  .fontColor(getTheme(this.isDark).textSecondary)
-                  .enabled(!this.deleting)
-                  .onClick(() => {
-                    if (!this.deleting) {
-                      this.deleteTarget = null;
-                    }
-                  })
-                Button(this.deleting ? '删除中...' : '确认删除')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).dangerBg)
-                  .fontColor(getTheme(this.isDark).dangerText)
-                  .enabled(!this.deleting)
-                  .onClick(() => {
-                    this.confirmDeleteGroup();
-                  })
+                  Row({ space: 10 }) {
+                    Button('取消')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                      .enabled(!this.deleting)
+                      .onClick(() => {
+                        if (!this.deleting) {
+                          this.deleteTarget = null;
+                        }
+                      })
+                    Button(this.deleting ? '删除中...' : '确认删除')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).dangerBg)
+                      .fontColor(getTheme(this.isDark).dangerText)
+                      .enabled(!this.deleting)
+                      .onClick(() => {
+                        this.confirmDeleteGroup();
+                      })
+                  }
+                  .width('100%')
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
               }
               .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('86%')
-            .constraintSize({ maxWidth: 400 })
+            .constraintSize({ maxWidth: 400, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
-            .alignItems(HorizontalAlign.Start)
             .onClick(() => {
             })
           }
@@ -601,7 +630,15 @@ export struct FavoritesPage {
         return;
       }
       if (CookieStore.getInstance().hasCookie() && !this.fetching) {
-        this.loadGroups(!this.needLogin, false);
+        const dirty = AppStorage.get<boolean>(KEY_FAVORITES_DIRTY) === true;
+        if (dirty) {
+          AppStorage.setOrCreate(KEY_FAVORITES_DIRTY, false);
+        }
+        if (dirty || this.needLogin) {
+          this.loadGroups(!this.needLogin, false);
+        } else {
+          this.loadGroups(true, false);
+        }
       }
     })
     .onBackPressed(() => {

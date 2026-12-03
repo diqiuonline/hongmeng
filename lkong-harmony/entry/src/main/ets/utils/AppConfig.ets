@@ -12,10 +12,13 @@ export const KEY_APP_FOREGROUND_SEQ: string = 'lkong_app_foreground_seq';
 export const KEY_SESSION_EPOCH: string = 'lkong_session_epoch';
 export const KEY_BLOCKLIST_SEQ: string = 'lkong_blocklist_seq';
 export const KEY_PENDING_EXTERNAL_URL: string = 'lkong_pending_external_url';
+export const KEY_ASSETS_DIRTY: string = 'lkong_assets_dirty';
+export const KEY_FAVORITES_DIRTY: string = 'lkong_favorites_dirty';
+export const KEY_BOOK_DATA_DIRTY: string = 'lkong_book_data_dirty';
 
 export class AppConfig {
   static readonly APP_NAME: string = '龙空客户端';
-  static readonly APP_VERSION: string = '1.6.2';
+  static readonly APP_VERSION: string = '1.7.0';
   static readonly API_URL: string = 'https://api.lkong.com/api';
   static readonly UPLOAD_URL: string = 'https://images.lkong.com/upload';
   static readonly IMAGE_BASE_URL: string = 'https://images.lkong.com/images/';

@@ -63,6 +63,27 @@ function formatDate(date: Date): string {
 }
 
 /**
+ * 格式化未来截止时间或需要精确时分的场景（如投票截止时间 YYYY-MM-DD HH:mm）。
+ */
+export function formatDateTime(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  const ts = parseTimestampMs(trimmed);
+  if (ts <= 0) {
+    return trimmed;
+  }
+  const date = new Date(ts);
+  const year = date.getFullYear();
+  const month = `${date.getMonth() + 1}`.padStart(2, '0');
+  const day = `${date.getDate()}`.padStart(2, '0');
+  const hour = `${date.getHours()}`.padStart(2, '0');
+  const minute = `${date.getMinutes()}`.padStart(2, '0');
+  return `${year}-${month}-${day} ${hour}:${minute}`;
+}
+
+/**
  * 返回北京时间（UTC+8）日历日期键（YYYY-MM-DD），确保与龙空服务端每日签到零点对齐。
  */
 export function getLocalDateKey(date?: Date): string {
@@ -75,17 +96,18 @@ export function getLocalDateKey(date?: Date): string {
 }
 
 /**
- * 返回本地时分文本（HH:mm），用于自动签到记录展示。
+ * 返回与 getLocalDateKey 一致的北京时间时分文本（HH:mm），防止跨时区日期时间错位。
  */
 export function formatClockTime(date?: Date): string {
   const target = date !== undefined ? date : new Date();
-  const hour = `${target.getHours()}`.padStart(2, '0');
-  const minute = `${target.getMinutes()}`.padStart(2, '0');
+  const bj = new Date(target.getTime() + BEIJING_OFFSET_MS);
+  const hour = `${bj.getUTCHours()}`.padStart(2, '0');
+  const minute = `${bj.getUTCMinutes()}`.padStart(2, '0');
   return `${hour}:${minute}`;
 }
 
 export function formatWordCount(words: number): string {
-  if (words <= 0) {
+  if (!isFinite(words) || words <= 0) {
     return '未知字数';
   }
   if (words >= 10000) {

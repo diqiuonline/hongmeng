@@ -20,6 +20,7 @@ import {
   insertTextAt,
   MentionRef,
   parseEditablePostContent,
+  remapImagePlaceholders,
   removeTokenOrCharAt,
   uploadedImageUrl
 } from '../utils/PostComposerUtils';
@@ -119,7 +120,10 @@ export struct ComposePage {
 
   private hideKeyboard(): void {
     try {
-      inputMethod.getController().stopInputSession();
+      if (canIUse('SystemCapability.MiscServices.InputMethodFramework')) {
+        inputMethod.getController().stopInputSession().catch(() => {
+        });
+      }
     } catch (error) {
       // 忽略软键盘未弹出时的收起异常。
     }
@@ -191,6 +195,15 @@ export struct ComposePage {
         });
       }
       this.attachments = restoredItems;
+      const restoredMentions: MentionRef[] = [];
+      if (saved.mentions !== undefined) {
+        for (const m of saved.mentions) {
+          if (m.uid > 0 && m.name.length > 0) {
+            restoredMentions.push({ uid: m.uid, name: m.name });
+          }
+        }
+      }
+      this.mentionRefs = restoredMentions;
       this.draftRestored = true;
       showToast(this.getUIContext(), '已恢复上次未发送的本地草稿');
     }
@@ -316,12 +329,31 @@ export struct ComposePage {
     if (this.mode === 'edit' || !this.draftInitialized || this.submitted || this.draftKey.length === 0) {
       return;
     }
+    const savedMentions: QuickUserItem[] = [];
+    for (const ref of this.mentionRefs) {
+      if (ref.uid > 0 && ref.name.length > 0) {
+        savedMentions.push({
+          uid: ref.uid,
+          name: ref.name,
+          avatarUrl: ''
+        });
+      }
+    }
     DraftPrefs.getInstance().saveDraft(this.draftKey, {
       title: this.mode === 'new' ? this.titleText : '',
       content: this.contentText,
       images: this.collectUploadedImages(),
+      mentions: savedMentions,
       updatedAt: Date.now()
     });
+  }
+
+  private flushPendingDraftSave(): void {
+    if (this.draftTimerId >= 0) {
+      clearTimeout(this.draftTimerId);
+      this.draftTimerId = -1;
+      this.saveDraftNow();
+    }
   }
 
   private async clearLocalDraft(): Promise<void> {
@@ -366,6 +398,7 @@ export struct ComposePage {
     if (this.submitting) {
       return;
     }
+    this.flushPendingDraftSave();
     if (this.hasUnsavedChanges()) {
       this.hideKeyboard();
       this.showLeaveConfirmModal = true;
@@ -392,6 +425,19 @@ export struct ComposePage {
     return false;
   }
 
+  private syncCaretLater(caret: number): void {
+    setTimeout(() => {
+      if (this.disappeared) {
+        return;
+      }
+      try {
+        this.contentController.caretPosition(caret);
+      } catch (error) {
+        // 忽略未聚焦时的光标同步异常。
+      }
+    }, 16);
+  }
+
   private insertTokenAtCaret(token: string): void {
     this.userEditedBeforeBootstrap = true;
     const rawStart = Math.max(0, Math.min(this.contentText.length, this.selectionStart));
@@ -404,11 +450,7 @@ export struct ComposePage {
     this.contentText = edited.text;
     this.selectionStart = edited.caret;
     this.selectionEnd = edited.caret;
-    try {
-      this.contentController.caretPosition(edited.caret);
-    } catch (error) {
-      // 忽略未聚焦时的光标同步异常。
-    }
+    this.syncCaretLater(edited.caret);
     this.scheduleDraftSave();
   }
 
@@ -420,24 +462,18 @@ export struct ComposePage {
       this.contentText = this.contentText.slice(0, rawStart) + this.contentText.slice(rawEnd);
       this.selectionStart = rawStart;
       this.selectionEnd = rawStart;
-      try {
-        this.contentController.caretPosition(rawStart);
-      } catch (error) {
-        // 忽略。
-      }
+      this.syncCaretLater(rawStart);
       this.scheduleDraftSave();
       return;
     }
-    const pos = rawStart > 0 ? rawStart : this.contentText.length;
-    const edited = removeTokenOrCharAt(this.contentText, pos);
+    if (rawStart <= 0) {
+      return;
+    }
+    const edited = removeTokenOrCharAt(this.contentText, rawStart);
     this.contentText = edited.text;
     this.selectionStart = edited.caret;
     this.selectionEnd = edited.caret;
-    try {
-      this.contentController.caretPosition(edited.caret);
-    } catch (error) {
-      // 忽略。
-    }
+    this.syncCaretLater(edited.caret);
     this.scheduleDraftSave();
   }
 
@@ -607,7 +643,40 @@ export struct ComposePage {
     }
   }
 
+  private collectDoneKeyIndexMap(): Map<string, number> {
+    const indexMap: Map<string, number> = new Map<string, number>();
+    let doneIdx = 0;
+    for (const item of this.attachments) {
+      if (item.status === 'done' && item.key.length > 0) {
+        indexMap.set(item.localId, doneIdx);
+        doneIdx = doneIdx + 1;
+      }
+    }
+    return indexMap;
+  }
+
+  private applyRemappedImagePlaceholders(beforeMap: Map<string, number>): void {
+    if (beforeMap.size === 0) {
+      return;
+    }
+    const afterMap = this.collectDoneKeyIndexMap();
+    const oldToNew: Map<number, number> = new Map<number, number>();
+    beforeMap.forEach((oldIdx: number, localId: string) => {
+      const nextIdx = afterMap.get(localId);
+      if (nextIdx !== undefined) {
+        oldToNew.set(oldIdx, nextIdx);
+      }
+    });
+    const remapped = remapImagePlaceholders(this.contentText, oldToNew);
+    if (remapped !== this.contentText) {
+      this.contentText = remapped;
+      this.selectionStart = Math.min(this.selectionStart, remapped.length);
+      this.selectionEnd = Math.min(this.selectionEnd, remapped.length);
+    }
+  }
+
   private removeAttachment(localId: string): void {
+    const beforeMap = this.collectDoneKeyIndexMap();
     const nextList: AttachmentItem[] = [];
     for (const item of this.attachments) {
       if (item.localId !== localId) {
@@ -615,6 +684,7 @@ export struct ComposePage {
       }
     }
     this.attachments = nextList;
+    this.applyRemappedImagePlaceholders(beforeMap);
     this.scheduleDraftSave();
   }
 
@@ -630,6 +700,7 @@ export struct ComposePage {
     if (idx < 0 || targetIdx < 0 || targetIdx >= this.attachments.length) {
       return;
     }
+    const beforeMap = this.collectDoneKeyIndexMap();
     const nextList: AttachmentItem[] = [];
     for (const item of this.attachments) {
       nextList.push(item);
@@ -638,6 +709,7 @@ export struct ComposePage {
     nextList[idx] = nextList[targetIdx];
     nextList[targetIdx] = tmp;
     this.attachments = nextList;
+    this.applyRemappedImagePlaceholders(beforeMap);
     this.scheduleDraftSave();
   }
 
@@ -1307,21 +1379,23 @@ export struct ComposePage {
 
         if (this.showMentionModal) {
           Column() {
-            Column({ space: 10 }) {
-              Row() {
-                Text('@提及坛友')
-                  .fontSize(16)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(getTheme(this.isDark).textPrimary)
-                Blank()
-                Text('关闭')
-                  .fontSize(13)
-                  .fontColor(getTheme(this.isDark).textSecondary)
-                  .onClick(() => {
-                    this.showMentionModal = false;
-                  })
-              }
-              .width('100%')
+            Column() {
+              Scroll() {
+                Column({ space: 10 }) {
+                  Row() {
+                    Text('@提及坛友')
+                      .fontSize(16)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(getTheme(this.isDark).textPrimary)
+                    Blank()
+                    Text('关闭')
+                      .fontSize(13)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                      .onClick(() => {
+                        this.showMentionModal = false;
+                      })
+                  }
+                  .width('100%')
 
               Row({ space: 8 }) {
                 TextInput({
@@ -1370,15 +1444,26 @@ export struct ComposePage {
                   ForEach(this.mentionResults, (u: QuickUserItem) => {
                     ListItem() {
                       Row({ space: 10 }) {
-                        Text(safeAvatarInitial(u.name))
-                          .width(32)
-                          .height(32)
-                          .borderRadius(16)
-                          .backgroundColor(getTheme(this.isDark).accentBg)
-                          .fontColor(getTheme(this.isDark).accent)
-                          .fontSize(13)
-                          .fontWeight(FontWeight.Medium)
-                          .textAlign(TextAlign.Center)
+                        Stack({ alignContent: Alignment.Center }) {
+                          Text(safeAvatarInitial(u.name))
+                            .width(32)
+                            .height(32)
+                            .borderRadius(16)
+                            .backgroundColor(getTheme(this.isDark).accentBg)
+                            .fontColor(getTheme(this.isDark).accent)
+                            .fontSize(13)
+                            .fontWeight(FontWeight.Medium)
+                            .textAlign(TextAlign.Center)
+                          if (u.avatarUrl.length > 0) {
+                            Image(u.avatarUrl)
+                              .width(32)
+                              .height(32)
+                              .borderRadius(16)
+                              .objectFit(ImageFit.Cover)
+                          }
+                        }
+                        .width(32)
+                        .height(32)
                         Column({ space: 2 }) {
                           Text(u.name)
                             .fontSize(14)
@@ -1411,13 +1496,19 @@ export struct ComposePage {
                   .fontColor(getTheme(this.isDark).textMuted)
                   .padding({ top: 6, bottom: 6 })
               }
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+              }
+              .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('88%')
-            .constraintSize({ maxWidth: 420 })
+            .constraintSize({ maxWidth: 420, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
-            .alignItems(HorizontalAlign.Start)
             .onClick(() => {
             })
           }
@@ -1432,44 +1523,52 @@ export struct ComposePage {
 
         if (this.showLossConfirmModal) {
           Column() {
-            Column({ space: 12 }) {
-              Text('确认保存编辑')
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(getTheme(this.isDark).textPrimary)
-              Text(`原帖包含 ${this.editLossWarnings.join('、')}，保存后这些特殊样式或节点可能无法保留。是否仍要提交保存？`)
-                .fontSize(13)
-                .lineHeight(20)
-                .fontColor(getTheme(this.isDark).textSecondary)
-              Row({ space: 10 }) {
-                Button('再想想')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                  .fontColor(getTheme(this.isDark).textSecondary)
-                  .onClick(() => {
-                    this.showLossConfirmModal = false;
-                  })
-                Button('确认保存')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).dangerBg)
-                  .fontColor(getTheme(this.isDark).dangerText)
-                  .onClick(() => {
-                    this.showLossConfirmModal = false;
-                    this.submit();
-                  })
+            Column() {
+              Scroll() {
+                Column({ space: 12 }) {
+                  Text('确认保存编辑')
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(getTheme(this.isDark).textPrimary)
+                  Text(`原帖包含 ${this.editLossWarnings.join('、')}，保存后这些特殊样式或节点可能无法保留。是否仍要提交保存？`)
+                    .fontSize(13)
+                    .lineHeight(20)
+                    .fontColor(getTheme(this.isDark).textSecondary)
+                  Row({ space: 10 }) {
+                    Button('再想想')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                      .onClick(() => {
+                        this.showLossConfirmModal = false;
+                      })
+                    Button('确认保存')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).dangerBg)
+                      .fontColor(getTheme(this.isDark).dangerText)
+                      .onClick(() => {
+                        this.showLossConfirmModal = false;
+                        this.submit();
+                      })
+                  }
+                  .width('100%')
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
               }
               .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('86%')
-            .constraintSize({ maxWidth: 400 })
+            .constraintSize({ maxWidth: 400, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
-            .alignItems(HorizontalAlign.Start)
             .onClick(() => {
             })
           }
@@ -1484,48 +1583,53 @@ export struct ComposePage {
 
         if (this.showLeaveConfirmModal) {
           Column() {
-            Column({ space: 12 }) {
-              Text(this.mode === 'edit' ? '放弃未保存的修改？' : '图片仍在上传中')
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(getTheme(this.isDark).textPrimary)
-              Text(
-                this.mode === 'edit'
-                  ? '编辑内容尚未提交保存，退出将丢失当前修改。'
-                  : '当前有图片仍在上传中，离开后未上传完成的图片不会被保存。'
-              )
-                .fontSize(13)
-                .lineHeight(20)
-                .fontColor(getTheme(this.isDark).textSecondary)
-              Row({ space: 10 }) {
-                Button('继续编辑')
+            Scroll() {
+              Column({ space: 12 }) {
+                Text(this.mode === 'edit' ? '放弃未保存的修改？' : '图片仍在上传中')
+                  .fontSize(16)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(getTheme(this.isDark).textPrimary)
+                Text(
+                  this.mode === 'edit'
+                    ? '编辑内容尚未提交保存，退出将丢失当前修改。'
+                    : '当前有图片仍在上传中，离开后未上传完成的图片不会被保存。'
+                )
                   .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                  .lineHeight(20)
                   .fontColor(getTheme(this.isDark).textSecondary)
-                  .onClick(() => {
-                    this.showLeaveConfirmModal = false;
-                  })
-                Button('确定退出')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).dangerBg)
-                  .fontColor(getTheme(this.isDark).dangerText)
-                  .onClick(() => {
-                    this.showLeaveConfirmModal = false;
-                    AppNavigator.getInstance().pop();
-                  })
+                Row({ space: 10 }) {
+                  Button('继续编辑')
+                    .fontSize(13)
+                    .height(36)
+                    .layoutWeight(1)
+                    .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                    .fontColor(getTheme(this.isDark).textSecondary)
+                    .onClick(() => {
+                      this.showLeaveConfirmModal = false;
+                    })
+                  Button('确定退出')
+                    .fontSize(13)
+                    .height(36)
+                    .layoutWeight(1)
+                    .backgroundColor(getTheme(this.isDark).dangerBg)
+                    .fontColor(getTheme(this.isDark).dangerText)
+                    .onClick(() => {
+                      this.showLeaveConfirmModal = false;
+                      this.flushPendingDraftSave();
+                      AppNavigator.getInstance().pop();
+                    })
+                }
+                .width('100%')
               }
               .width('100%')
+              .padding(16)
+              .backgroundColor(getTheme(this.isDark).cardBg)
+              .borderRadius(14)
+              .alignItems(HorizontalAlign.Start)
             }
             .width('86%')
-            .constraintSize({ maxWidth: 400 })
-            .padding(16)
-            .backgroundColor(getTheme(this.isDark).cardBg)
-            .borderRadius(14)
-            .alignItems(HorizontalAlign.Start)
+            .constraintSize({ maxWidth: 400, maxHeight: '86%' })
+            .scrollBar(BarState.Auto)
             .onClick(() => {
             })
           }
@@ -1628,6 +1732,7 @@ export struct ComposePage {
         this.previewMode = false;
         return true;
       }
+      this.flushPendingDraftSave();
       if (this.hasUnsavedChanges()) {
         this.hideKeyboard();
         this.showLeaveConfirmModal = true;

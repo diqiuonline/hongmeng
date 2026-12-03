@@ -28,13 +28,16 @@ export interface HttpJsonResponse {
 
 export interface HttpPostOptions {
   skipAuthCookie?: boolean;
+  overrideCookie?: string;
   shouldContinue?: () => boolean;
 }
 
 export class HttpClient {
   private static instance: HttpClient = new HttpClient();
-  private lastRequestAt: number = 0;
-  private queueTail: Promise<void> = Promise.resolve();
+  private apiLastRequestAt: number = 0;
+  private apiQueueTail: Promise<void> = Promise.resolve();
+  private uploadLastRequestAt: number = 0;
+  private uploadQueueTail: Promise<void> = Promise.resolve();
 
   static getInstance(): HttpClient {
     return HttpClient.instance;
@@ -58,10 +61,11 @@ export class HttpClient {
       throw new ApiError(ErrorKind.CANCELLED, '请求已取消。');
     }
 
-    await this.waitForSlot(shouldContinue);
+    await this.waitForQueueSlot(false, shouldContinue);
 
     const skipCookie = options !== undefined && options.skipAuthCookie === true;
-    const header = this.buildCommonHeader(skipCookie);
+    const overrideCookie = options !== undefined ? options.overrideCookie : undefined;
+    const header = this.buildCommonHeader(skipCookie, overrideCookie);
     header['Accept'] = '*/*';
     header['Content-Type'] = 'application/json';
 
@@ -119,7 +123,7 @@ export class HttpClient {
     if (shouldContinue !== undefined && !shouldContinue()) {
       throw new ApiError(ErrorKind.CANCELLED, '上传已取消。');
     }
-    await this.waitForSlot(shouldContinue);
+    await this.waitForQueueSlot(true, shouldContinue);
 
     const header = this.buildCommonHeader(false);
     header['Accept'] = '*/*';
@@ -210,14 +214,16 @@ export class HttpClient {
     }
   }
 
-  private buildCommonHeader(skipCookie: boolean): Record<string, string> {
+  private buildCommonHeader(skipCookie: boolean, overrideCookie?: string): Record<string, string> {
     const header: Record<string, string> = {
       'User-Agent': USER_AGENT,
       'Accept-Language': 'zh-CN,zh;q=0.9',
       'Referer': 'https://www.lkong.com/'
     };
     if (!skipCookie) {
-      const cookie = CookieStore.getInstance().getCookie();
+      const cookie = overrideCookie !== undefined && overrideCookie.length > 0
+        ? overrideCookie
+        : CookieStore.getInstance().getCookie();
       if (cookie.length > 0) {
         header['Cookie'] = cookie;
       }
@@ -238,26 +244,31 @@ export class HttpClient {
   }
 
   /**
-   * 链式排队节流：通过 Promise 链锁确保并发调用也保持至少 800ms 间隔。
-   * 对等待时间做 [0, MIN_INTERVAL_MS] 钳制，防止系统时间回拨导致请求永久挂起；
-   * 若排队期间调用方已退页取消，直接跳出不占用节流槽位。
+   * 链式排队节流：按域名拆分 GraphQL API 与图床上传队列，各自保持至少 800ms 间隔，
+   * 既防止时钟回拨卡死，又避免多图上传阻塞论坛浏览查询。
    */
-  private async waitForSlot(shouldContinue?: () => boolean): Promise<void> {
-    const previous = this.queueTail;
+  private async waitForQueueSlot(isUpload: boolean, shouldContinue?: () => boolean): Promise<void> {
+    const previous = isUpload ? this.uploadQueueTail : this.apiQueueTail;
     let release: () => void = () => {
     };
-    this.queueTail = new Promise<void>((resolve) => {
+    const next = new Promise<void>((resolve) => {
       release = resolve;
     });
+    if (isUpload) {
+      this.uploadQueueTail = next;
+    } else {
+      this.apiQueueTail = next;
+    }
     await previous;
     try {
       if (shouldContinue !== undefined && !shouldContinue()) {
         throw new ApiError(ErrorKind.CANCELLED, '请求已取消。');
       }
+      const lastAt = isUpload ? this.uploadLastRequestAt : this.apiLastRequestAt;
       const now = Date.now();
-      const elapsed = now - this.lastRequestAt;
+      const elapsed = now - lastAt;
       let wait = 0;
-      if (this.lastRequestAt > 0 && elapsed >= 0 && elapsed < MIN_INTERVAL_MS) {
+      if (lastAt > 0 && elapsed >= 0 && elapsed < MIN_INTERVAL_MS) {
         wait = MIN_INTERVAL_MS - elapsed;
       }
       if (wait > 0) {
@@ -270,7 +281,12 @@ export class HttpClient {
       if (shouldContinue !== undefined && !shouldContinue()) {
         throw new ApiError(ErrorKind.CANCELLED, '请求已取消。');
       }
-      this.lastRequestAt = Date.now();
+      const doneAt = Date.now();
+      if (isUpload) {
+        this.uploadLastRequestAt = doneAt;
+      } else {
+        this.apiLastRequestAt = doneAt;
+      }
     } finally {
       release();
     }

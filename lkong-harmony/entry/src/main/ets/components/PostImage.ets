@@ -101,9 +101,13 @@ export struct PostImage {
         .backgroundColor(this.imageBackdropColor())
         .onComplete((event) => {
           if (event !== undefined && event.width > 0 && event.height > 0) {
-            this.naturalWidthVp = this.pxToVpSafe(event.width);
-            this.aspectRatioValue = clampRatio(event.width / event.height);
-            this.loaded = true;
+            const nextWidthVp = this.pxToVpSafe(event.width);
+            const nextRatio = clampRatio(event.width / event.height);
+            if (!this.loaded || this.naturalWidthVp !== nextWidthVp || this.aspectRatioValue !== nextRatio) {
+              this.naturalWidthVp = nextWidthVp;
+              this.aspectRatioValue = nextRatio;
+              this.loaded = true;
+            }
           }
         })
         .onError(() => {

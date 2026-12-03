@@ -9,7 +9,7 @@ import { CookieStore } from '../store/CookieStore';
 import { DisplayPrefs } from '../store/DisplayPrefs';
 import { PaginationBar } from '../components/PaginationBar';
 import { StateView } from '../components/StateView';
-import { KEY_USER_FOLLOW_SEQ } from '../utils/AppConfig';
+import { KEY_SESSION_EPOCH, KEY_USER_FOLLOW_SEQ } from '../utils/AppConfig';
 import {
   AppNavigator,
   ForumRouteParams,
@@ -99,17 +99,48 @@ export struct UserRelationPage {
   @State busyForumFid: number = 0;
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
+  @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChange') sessionEpoch: number = 0;
+  @StorageProp(KEY_USER_FOLLOW_SEQ) @Watch('onUserFollowSeqChange') userFollowSeq: number = 0;
 
   private tabsController: TabsController = new TabsController();
+  private followScroller: Scroller = new Scroller();
+  private fansScroller: Scroller = new Scroller();
+  private forumsScroller: Scroller = new Scroller();
   private readyHandled: boolean = false;
   private bootstrapped: boolean = false;
   private disappeared: boolean = false;
   private followSeq: number = 0;
   private fansSeq: number = 0;
   private forumsSeq: number = 0;
+  private selfFollowBump: boolean = false;
 
   aboutToDisappear(): void {
     this.disappeared = true;
+  }
+
+  onSessionEpochChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    this.followLoaded = false;
+    this.fansLoaded = false;
+    this.forumsLoaded = false;
+    this.loadTab(this.activeTab, 1, false);
+  }
+
+  onUserFollowSeqChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    if (this.selfFollowBump) {
+      this.selfFollowBump = false;
+      return;
+    }
+    if (this.activeTab === 0 && this.followLoaded) {
+      this.loadFollowUsers(this.followPage, true);
+    } else if (this.activeTab === 1 && this.fansLoaded) {
+      this.loadFansUsers(this.fansPage, true);
+    }
   }
 
   private async bootstrap(): Promise<void> {
@@ -159,6 +190,13 @@ export struct UserRelationPage {
       this.followUsers = list;
       this.followHasMore = list.length >= PAGE_SIZE_HINT;
       this.followLoaded = true;
+      if (!fromPull) {
+        try {
+          this.followScroller.scrollToIndex(0, false);
+        } catch (e) {
+          // 忽略。
+        }
+      }
     } catch (error) {
       if (this.disappeared || this.followSeq !== seq) {
         return;
@@ -206,6 +244,13 @@ export struct UserRelationPage {
       this.fansUsers = list;
       this.fansHasMore = list.length >= PAGE_SIZE_HINT;
       this.fansLoaded = true;
+      if (!fromPull) {
+        try {
+          this.fansScroller.scrollToIndex(0, false);
+        } catch (e) {
+          // 忽略。
+        }
+      }
     } catch (error) {
       if (this.disappeared || this.fansSeq !== seq) {
         return;
@@ -253,6 +298,13 @@ export struct UserRelationPage {
       this.forums = list;
       this.forumsHasMore = list.length >= PAGE_SIZE_HINT;
       this.forumsLoaded = true;
+      if (!fromPull) {
+        try {
+          this.forumsScroller.scrollToIndex(0, false);
+        } catch (e) {
+          // 忽略。
+        }
+      }
     } catch (error) {
       if (this.disappeared || this.forumsSeq !== seq) {
         return;
@@ -311,9 +363,12 @@ export struct UserRelationPage {
         };
         if (isFansTab) {
           this.fansUsers = updateList(this.fansUsers);
+          this.followUsers = updateList(this.followUsers);
         } else {
           this.followUsers = updateList(this.followUsers);
+          this.fansUsers = updateList(this.fansUsers);
         }
+        this.selfFollowBump = true;
         const prevSeq = AppStorage.get<number>(KEY_USER_FOLLOW_SEQ);
         AppStorage.setOrCreate(KEY_USER_FOLLOW_SEQ, (prevSeq === undefined ? 0 : prevSeq) + 1);
         showToast(this.getUIContext(), nextFollow ? `已关注 ${user.name}` : `已取消关注 ${user.name}`);
@@ -449,23 +504,15 @@ export struct UserRelationPage {
   }
 
   @Builder
-  private renderUserListTab(
-    users: RelationUserItem[],
-    page: number,
-    hasMore: boolean,
-    loading: boolean,
-    error: string,
-    needLogin: boolean,
-    isFansTab: boolean
-  ) {
-    if (loading) {
+  private renderUserListTab(isFansTab: boolean) {
+    if (isFansTab ? this.fansLoading : this.followLoading) {
       Column() {
         LoadingProgress().width(36).height(36).color(getTheme(this.isDark).accent)
         Text('正在加载...').fontSize(13).fontColor(getTheme(this.isDark).textSecondary).margin({ top: 8 })
       }
       .layoutWeight(1)
       .justifyContent(FlexAlign.Center)
-    } else if (needLogin) {
+    } else if (isFansTab ? this.fansNeedLogin : this.followNeedLogin) {
       Column() {
         StateView({
           title: '需要登录',
@@ -478,14 +525,14 @@ export struct UserRelationPage {
       }
       .layoutWeight(1)
       .justifyContent(FlexAlign.Center)
-    } else if (error.length > 0) {
+    } else if ((isFansTab ? this.fansError : this.followError).length > 0) {
       Column() {
         StateView({
           title: '加载失败',
-          message: error,
+          message: isFansTab ? this.fansError : this.followError,
           actionText: '重试',
           onAction: () => {
-            this.loadTab(isFansTab ? 1 : 0, page, false);
+            this.loadTab(isFansTab ? 1 : 0, isFansTab ? this.fansPage : this.followPage, false);
           }
         })
       }
@@ -493,18 +540,20 @@ export struct UserRelationPage {
       .justifyContent(FlexAlign.Center)
     } else {
       Column() {
-        if (users.length === 0) {
+        if ((isFansTab ? this.fansUsers : this.followUsers).length === 0) {
           Column() {
             StateView({
               title: isFansTab ? '暂无粉丝' : '暂无关注',
-              message: page > 1 ? '当前页没有更多记录，可返回上一页。' : '当前列表为空。'
+              message: (isFansTab ? this.fansPage : this.followPage) > 1
+                ? '当前页没有更多记录，可返回上一页。'
+                : '当前列表为空。'
             })
           }
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
         } else {
-          List({ space: 10 }) {
-            ForEach(users, (item: RelationUserItem) => {
+          List({ space: 10, scroller: isFansTab ? this.fansScroller : this.followScroller }) {
+            ForEach(isFansTab ? this.fansUsers : this.followUsers, (item: RelationUserItem) => {
               ListItem() {
                 Row({ space: 10 }) {
                   RelationAvatar({
@@ -557,7 +606,7 @@ export struct UserRelationPage {
                 })
               }
             }, (item: RelationUserItem) =>
-              `${this.isDark ? 'd' : 'l'}_${isFansTab ? 'fn' : 'fl'}_${page}_${item.uid}_${item.isFollow ? '1' : '0'}_${this.busyUserUid}`
+              `${this.isDark ? 'd' : 'l'}_${isFansTab ? 'fn' : 'fl'}_${isFansTab ? this.fansPage : this.followPage}_${item.uid}_${item.isFollow ? '1' : '0'}_${this.busyUserUid === item.uid ? '1' : '0'}`
             )
           }
           .layoutWeight(1)
@@ -566,16 +615,18 @@ export struct UserRelationPage {
           .scrollBar(BarState.Auto)
         }
 
-        if (users.length > 0 || page > 1) {
+        if ((isFansTab ? this.fansUsers : this.followUsers).length > 0 || (isFansTab ? this.fansPage : this.followPage) > 1) {
           PaginationBar({
-            page: page,
-            hasMore: hasMore,
-            loading: loading,
+            page: isFansTab ? this.fansPage : this.followPage,
+            hasMore: isFansTab ? this.fansHasMore : this.followHasMore,
+            loading: isFansTab ? this.fansLoading : this.followLoading,
             onPrev: () => {
-              this.loadTab(isFansTab ? 1 : 0, page - 1, false);
+              const cur = isFansTab ? this.fansPage : this.followPage;
+              this.loadTab(isFansTab ? 1 : 0, cur - 1, false);
             },
             onNext: () => {
-              this.loadTab(isFansTab ? 1 : 0, page + 1, false);
+              const cur = isFansTab ? this.fansPage : this.followPage;
+              this.loadTab(isFansTab ? 1 : 0, cur + 1, false);
             }
           })
         }
@@ -632,7 +683,7 @@ export struct UserRelationPage {
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
         } else {
-          List({ space: 10 }) {
+          List({ space: 10, scroller: this.forumsScroller }) {
             ForEach(this.forums, (forum: RelationForumItem) => {
               ListItem() {
                 Row({ space: 10 }) {
@@ -690,7 +741,7 @@ export struct UserRelationPage {
                 })
               }
             }, (forum: RelationForumItem) =>
-              `${this.isDark ? 'd' : 'l'}_rf_${this.forumsPage}_${forum.fid}_${forum.isFollow ? '1' : '0'}_${this.busyForumFid}`
+              `${this.isDark ? 'd' : 'l'}_rf_${this.forumsPage}_${forum.fid}_${forum.isFollow ? '1' : '0'}_${this.busyForumFid === forum.fid ? '1' : '0'}`
             )
           }
           .layoutWeight(1)
@@ -762,15 +813,7 @@ export struct UserRelationPage {
           TabContent() {
             Refresh({ refreshing: $$this.followRefreshing }) {
               Column() {
-                this.renderUserListTab(
-                  this.followUsers,
-                  this.followPage,
-                  this.followHasMore,
-                  this.followLoading,
-                  this.followError,
-                  this.followNeedLogin,
-                  false
-                )
+                this.renderUserListTab(false)
               }
               .width('100%')
               .height('100%')
@@ -783,15 +826,7 @@ export struct UserRelationPage {
           TabContent() {
             Refresh({ refreshing: $$this.fansRefreshing }) {
               Column() {
-                this.renderUserListTab(
-                  this.fansUsers,
-                  this.fansPage,
-                  this.fansHasMore,
-                  this.fansLoading,
-                  this.fansError,
-                  this.fansNeedLogin,
-                  true
-                )
+                this.renderUserListTab(true)
               }
               .width('100%')
               .height('100%')

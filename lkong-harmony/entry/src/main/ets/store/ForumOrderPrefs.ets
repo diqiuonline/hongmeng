@@ -19,6 +19,16 @@ export class ForumOrderPrefs {
   private pinnedFids: number[] = [];
   private orderFids: number[] = [];
   private searchHistory: string[] = [];
+  private orderMutatedInMemory: boolean = false;
+  private historyMutatedInMemory: boolean = false;
+  private writeChain: Promise<void> = Promise.resolve();
+
+  private enqueueWrite(task: () => Promise<void>): Promise<void> {
+    const next = this.writeChain.then(task, task);
+    this.writeChain = next.catch(() => {
+    });
+    return next;
+  }
 
   static getInstance(): ForumOrderPrefs {
     return ForumOrderPrefs.instance;
@@ -46,10 +56,20 @@ export class ForumOrderPrefs {
       const rawPinned = String(await this.prefs.get(KEY_PINNED_FIDS, '[]'));
       const rawOrder = String(await this.prefs.get(KEY_ORDER_FIDS, '[]'));
       const rawHistory = String(await this.prefs.get(KEY_SEARCH_HISTORY, '[]'));
-      this.pinnedFids = parseNumberArray(rawPinned);
-      this.orderFids = parseNumberArray(rawOrder);
-      this.searchHistory = parseStringArray(rawHistory);
+      if (!this.orderMutatedInMemory) {
+        this.pinnedFids = parseNumberArray(rawPinned);
+        this.orderFids = parseNumberArray(rawOrder);
+      }
+      if (!this.historyMutatedInMemory) {
+        this.searchHistory = parseStringArray(rawHistory);
+      }
       this.initialized = true;
+      if (this.orderMutatedInMemory) {
+        await this.saveForumOrder();
+      }
+      if (this.historyMutatedInMemory) {
+        await this.saveSearchHistory();
+      }
     } catch (error) {
       this.prefs = null;
     }
@@ -294,28 +314,37 @@ export class ForumOrderPrefs {
   }
 
   private async saveForumOrder(): Promise<void> {
-    if (this.prefs === null) {
-      return;
-    }
-    try {
-      await this.prefs.put(KEY_PINNED_FIDS, JSON.stringify(this.pinnedFids));
-      await this.prefs.put(KEY_ORDER_FIDS, JSON.stringify(this.orderFids));
-      await this.prefs.flush();
-    } catch (error) {
-      // 持久化失败不影响当前内存态生效。
-    }
+    this.orderMutatedInMemory = true;
+    const pinnedSnap = JSON.stringify(this.pinnedFids);
+    const orderSnap = JSON.stringify(this.orderFids);
+    await this.enqueueWrite(async () => {
+      if (this.prefs === null) {
+        return;
+      }
+      try {
+        await this.prefs.put(KEY_PINNED_FIDS, pinnedSnap);
+        await this.prefs.put(KEY_ORDER_FIDS, orderSnap);
+        await this.prefs.flush();
+      } catch (error) {
+        // 持久化失败不影响当前内存态生效。
+      }
+    });
   }
 
   private async saveSearchHistory(): Promise<void> {
-    if (this.prefs === null) {
-      return;
-    }
-    try {
-      await this.prefs.put(KEY_SEARCH_HISTORY, JSON.stringify(this.searchHistory));
-      await this.prefs.flush();
-    } catch (error) {
-      // 持久化失败不影响当前内存态生效。
-    }
+    this.historyMutatedInMemory = true;
+    const historySnap = JSON.stringify(this.searchHistory);
+    await this.enqueueWrite(async () => {
+      if (this.prefs === null) {
+        return;
+      }
+      try {
+        await this.prefs.put(KEY_SEARCH_HISTORY, historySnap);
+        await this.prefs.flush();
+      } catch (error) {
+        // 持久化失败不影响当前内存态生效。
+      }
+    });
   }
 }
 

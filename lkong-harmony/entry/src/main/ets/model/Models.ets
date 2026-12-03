@@ -57,6 +57,7 @@ export interface ThreadDetail {
   title: string;
   authorName: string;
   authorId: number;
+  authorAvatarUrl: string;
   postTime: string;
   replyCount: number;
   viewCount: number;
@@ -64,6 +65,7 @@ export interface ThreadDetail {
   fid: number;
   firstPid: string;
   isLocked: boolean;
+  isDigest: boolean;
   highlight: number;
   tags: ThreadTag[];
   resolvedPage: number;
@@ -93,6 +95,7 @@ export interface PostItem {
   floor: string;
   authorName: string;
   authorId: number;
+  authorAvatarUrl: string;
   postTime: string;
   contentHtml: string;
   isAuthor: boolean;
@@ -134,6 +137,7 @@ export interface LocalDraft {
   title: string;
   content: string;
   images: UploadedImage[];
+  mentions?: QuickUserItem[];
   updatedAt: number;
 }
 
@@ -185,6 +189,11 @@ export interface AtMeItem {
   typeName: string;
   bookBid: number;
   bookTitle: string;
+  bookAuthor: string;
+  bookScore: number;
+  quotePid: string;
+  quoteAuthorName: string;
+  quoteContentHtml: string;
 }
 
 export interface AtMeListResult {
@@ -417,6 +426,11 @@ export interface FavoriteEntry {
   typeName: string;
   bookBid: number;
   bookTitle: string;
+  bookAuthor: string;
+  bookScore: number;
+  quotePid: string;
+  quoteAuthorName: string;
+  quoteContentHtml: string;
 }
 
 export interface FavoriteGroupDetailData {
@@ -578,6 +592,7 @@ export interface BookListSummary {
   lastActiveAt: string;
   authorName: string;
   authorAvatarUrl: string;
+  coverUrl: string;
   isFavorited: boolean;
 }
 

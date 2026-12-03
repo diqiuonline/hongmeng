@@ -21,6 +21,15 @@ export class PunchPrefs {
   private lastPunchDate: string = '';
   private lastPunchUid: number = 0;
   private lastAutoNote: string = '';
+  private runtimeMutatedInMemory: boolean = false;
+  private writeChain: Promise<void> = Promise.resolve();
+
+  private enqueueWrite(task: () => Promise<void>): Promise<void> {
+    const next = this.writeChain.then(task, task);
+    this.writeChain = next.catch(() => {
+    });
+    return next;
+  }
 
   private constructor() {
     this.syncAppStorage();
@@ -59,11 +68,29 @@ export class PunchPrefs {
           this.autoPunchEnabled = String(rawEnabled) !== 'false';
         }
       }
-      this.lastPunchDate = String(await this.prefs.get(KEY_LAST_PUNCH_DATE, ''));
-      const rawUid = Number(await this.prefs.get(KEY_LAST_PUNCH_UID, 0));
-      this.lastPunchUid = isNaN(rawUid) ? 0 : rawUid;
-      this.lastAutoNote = String(await this.prefs.get(KEY_LAST_AUTO_NOTE, ''));
+      if (!this.runtimeMutatedInMemory) {
+        this.lastPunchDate = String(await this.prefs.get(KEY_LAST_PUNCH_DATE, ''));
+        const rawUid = Number(await this.prefs.get(KEY_LAST_PUNCH_UID, 0));
+        this.lastPunchUid = isNaN(rawUid) ? 0 : rawUid;
+        this.lastAutoNote = String(await this.prefs.get(KEY_LAST_AUTO_NOTE, ''));
+      }
       this.initialized = true;
+      if (this.enabledMutatedInMemory) {
+        const enabledVal = this.autoPunchEnabled;
+        await this.enqueueWrite(async () => {
+          if (this.prefs !== null) {
+            try {
+              await this.prefs.put(KEY_ENABLED, enabledVal);
+              await this.prefs.flush();
+            } catch (err) {
+              // 忽略。
+            }
+          }
+        });
+      }
+      if (this.runtimeMutatedInMemory) {
+        await this.flushRuntimeState();
+      }
     } catch (error) {
       this.prefs = null;
     }
@@ -79,14 +106,16 @@ export class PunchPrefs {
     this.autoPunchEnabled = enabled;
     this.syncAppStorage();
 
-    if (this.prefs !== null) {
-      try {
-        await this.prefs.put(KEY_ENABLED, enabled);
-        await this.prefs.flush();
-      } catch (error) {
-        // 内存中已生效，持久化失败不阻塞开关切换。
+    await this.enqueueWrite(async () => {
+      if (this.prefs !== null) {
+        try {
+          await this.prefs.put(KEY_ENABLED, enabled);
+          await this.prefs.flush();
+        } catch (error) {
+          // 内存中已生效，持久化失败不阻塞开关切换。
+        }
       }
-    }
+    });
   }
 
   isPunchedTodayForUid(uid: number, today: string): boolean {
@@ -100,6 +129,7 @@ export class PunchPrefs {
   }
 
   async recordPunched(uid: number, today: string, note?: string): Promise<void> {
+    this.runtimeMutatedInMemory = true;
     this.lastPunchDate = today;
     if (uid > 0) {
       this.lastPunchUid = uid;
@@ -108,51 +138,42 @@ export class PunchPrefs {
       this.lastAutoNote = note;
     }
     this.syncAppStorage();
-
-    if (this.prefs !== null) {
-      try {
-        await this.prefs.put(KEY_LAST_PUNCH_DATE, this.lastPunchDate);
-        await this.prefs.put(KEY_LAST_PUNCH_UID, this.lastPunchUid);
-        if (note !== undefined) {
-          await this.prefs.put(KEY_LAST_AUTO_NOTE, this.lastAutoNote);
-        }
-        await this.prefs.flush();
-      } catch (error) {
-        // 忽略本地记录写入异常。
-      }
-    }
+    await this.flushRuntimeState();
   }
 
   async recordAutoNote(note: string): Promise<void> {
+    this.runtimeMutatedInMemory = true;
     this.lastAutoNote = note;
     this.syncAppStorage();
-
-    if (this.prefs !== null) {
-      try {
-        await this.prefs.put(KEY_LAST_AUTO_NOTE, this.lastAutoNote);
-        await this.prefs.flush();
-      } catch (error) {
-        // 忽略本地记录写入异常。
-      }
-    }
+    await this.flushRuntimeState();
   }
 
   async clearRuntimeState(): Promise<void> {
+    this.runtimeMutatedInMemory = true;
     this.lastPunchDate = '';
     this.lastPunchUid = 0;
     this.lastAutoNote = '';
     this.syncAppStorage();
+    await this.flushRuntimeState();
+  }
 
-    if (this.prefs !== null) {
+  private async flushRuntimeState(): Promise<void> {
+    const dateSnapshot = this.lastPunchDate;
+    const uidSnapshot = this.lastPunchUid;
+    const noteSnapshot = this.lastAutoNote;
+    await this.enqueueWrite(async () => {
+      if (this.prefs === null) {
+        return;
+      }
       try {
-        await this.prefs.put(KEY_LAST_PUNCH_DATE, '');
-        await this.prefs.put(KEY_LAST_PUNCH_UID, 0);
-        await this.prefs.put(KEY_LAST_AUTO_NOTE, '');
+        await this.prefs.put(KEY_LAST_PUNCH_DATE, dateSnapshot);
+        await this.prefs.put(KEY_LAST_PUNCH_UID, uidSnapshot);
+        await this.prefs.put(KEY_LAST_AUTO_NOTE, noteSnapshot);
         await this.prefs.flush();
       } catch (error) {
-        // 忽略退出登录清理异常。
+        // 忽略本地记录写入异常。
       }
-    }
+    });
   }
 
   private syncAppStorage(): void {

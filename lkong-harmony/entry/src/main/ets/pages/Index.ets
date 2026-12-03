@@ -11,6 +11,7 @@ import { navigateByLkongUrl } from '../components/LinkActionDialog';
 import { StateView } from '../components/StateView';
 import {
   KEY_APP_FOREGROUND_SEQ,
+  KEY_ASSETS_DIRTY,
   KEY_AUTO_PUNCH_ENABLED,
   KEY_BLOCKLIST_SEQ,
   KEY_NOTICE_COUNT_DIRTY,
@@ -86,6 +87,7 @@ struct Index {
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
   @StorageProp(KEY_AUTO_PUNCH_ENABLED) autoPunchEnabled: boolean = true;
+  @StorageProp(KEY_ASSETS_DIRTY) @Watch('onAssetsDirtyChanged') assetsDirty: boolean = false;
   @StorageProp(KEY_APP_FOREGROUND_SEQ) @Watch('onAppForegroundChanged') appForegroundSeq: number = 0;
   @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChanged') sessionEpoch: number = 0;
   @StorageProp(KEY_BLOCKLIST_SEQ) @Watch('onBlocklistChanged') blocklistSeq: number = 0;
@@ -157,12 +159,38 @@ struct Index {
     this.loadForums(false);
     this.loadPunchInfo(true);
     this.loadNoticeCount(true);
-    this.loadMyAssets(true);
+    if (this.activeTab === 3) {
+      this.loadMyAssets(true);
+    } else {
+      const delayedEpoch = this.sessionEpoch;
+      setTimeout(() => {
+        if (this.sessionEpoch === delayedEpoch && CookieStore.getInstance().hasCookie()) {
+          if (this.myAssets === null) {
+            this.loadMyAssets(false);
+          }
+        }
+      }, 900);
+    }
     if (this.activeTab === 1) {
       this.loadHotThreads(false);
     }
-    LkongApi.getInstance().getUserBlacklist(1).catch(() => {
-    });
+    const blEpoch = this.sessionEpoch;
+    setTimeout(() => {
+      if (this.sessionEpoch === blEpoch && CookieStore.getInstance().hasCookie()) {
+        LkongApi.getInstance().getUserBlacklist(1).catch(() => {
+        });
+      }
+    }, 1800);
+  }
+
+  private onAssetsDirtyChanged(): void {
+    if (!this.bootstrapped || !this.assetsDirty || !CookieStore.getInstance().hasCookie()) {
+      return;
+    }
+    if (this.activeTab === 3) {
+      AppStorage.setOrCreate(KEY_ASSETS_DIRTY, false);
+      this.loadMyAssets(true);
+    }
   }
 
   private onBlocklistChanged(): void {
@@ -251,7 +279,11 @@ struct Index {
       AppStorage.setOrCreate(KEY_NOTICE_COUNT_DIRTY, false);
       this.loadNoticeCount(false);
     }
-    if (this.activeTab === 3 || Date.now() - this.lastAssetsFetchAt > 60000) {
+    const assetsDirty = AppStorage.get<boolean>(KEY_ASSETS_DIRTY);
+    if (assetsDirty === true) {
+      AppStorage.setOrCreate(KEY_ASSETS_DIRTY, false);
+      this.loadMyAssets(true);
+    } else if (this.activeTab === 3 || Date.now() - this.lastAssetsFetchAt > 60000) {
       this.loadMyAssets(false);
     }
     if (this.activeTab === 1 && this.hotNeedLogin && !this.hotLoading) {
@@ -295,8 +327,7 @@ struct Index {
       return;
     }
     if (!this.punchInfo.isPunch && PunchPrefs.getInstance().isEnabled() && !this.punchSubmitting) {
-      const uid = this.resolvePunchUid(this.punchInfo);
-      const attemptKey = `${uid}_${today}`;
+      const attemptKey = `${this.sessionEpoch}_${today}`;
       if (this.autoPunchAttemptedKey !== attemptKey) {
         this.autoPunchAttemptedKey = attemptKey;
         this.doPunch(true);
@@ -317,9 +348,23 @@ struct Index {
     if (this.loggedIn) {
       await this.loadPunchInfo(true);
       this.loadNoticeCount(true);
-      this.loadMyAssets(true);
-      LkongApi.getInstance().getUserBlacklist(1).catch(() => {
-      });
+      if (this.activeTab === 3) {
+        this.loadMyAssets(true);
+      } else {
+        const delayedEpoch = this.sessionEpoch;
+        setTimeout(() => {
+          if (this.sessionEpoch === delayedEpoch && CookieStore.getInstance().hasCookie() && this.myAssets === null) {
+            this.loadMyAssets(false);
+          }
+        }, 900);
+      }
+      const blEpoch = this.sessionEpoch;
+      setTimeout(() => {
+        if (this.sessionEpoch === blEpoch && CookieStore.getInstance().hasCookie()) {
+          LkongApi.getInstance().getUserBlacklist(1).catch(() => {
+          });
+        }
+      }, 1800);
     }
     this.consumePendingExternalUrl();
   }
@@ -501,9 +546,13 @@ struct Index {
       return;
     }
     this.punchSubmitting = true;
+    const epoch = this.sessionEpoch;
     const today = getLocalDateKey();
     try {
       const result = await LkongApi.getInstance().punch();
+      if (this.sessionEpoch !== epoch || !CookieStore.getInstance().hasCookie()) {
+        return;
+      }
       this.punchInfo = result;
       this.punchError = '';
       this.lastPunchLoadedDate = today;
@@ -512,6 +561,9 @@ struct Index {
         ? `${today} ${formatClockTime()} 自动签到成功（连续 ${result.punchDay} 天）`
         : `${today} ${formatClockTime()} 手动签到成功（连续 ${result.punchDay} 天）`;
       await PunchPrefs.getInstance().recordPunched(uid, today, note);
+      if (this.sessionEpoch !== epoch || !CookieStore.getInstance().hasCookie()) {
+        return;
+      }
       showToast(
         this.getUIContext(),
         isAuto
@@ -520,6 +572,9 @@ struct Index {
       );
       this.loadMyAssets(true);
     } catch (error) {
+      if (this.sessionEpoch !== epoch || !CookieStore.getInstance().hasCookie()) {
+        return;
+      }
       const message = error instanceof ApiError ? error.message : '签到失败，请稍后重试。';
       if (isAuto) {
         await PunchPrefs.getInstance().recordAutoNote(`${today} ${formatClockTime()} 自动签到失败：${message}`);
@@ -556,7 +611,11 @@ struct Index {
     if (index === 1 && !this.hotLoaded && !this.hotLoading) {
       this.loadHotThreads(false);
     } else if (index === 3 && this.loggedIn) {
-      this.loadMyAssets(false);
+      const assetsDirty = AppStorage.get<boolean>(KEY_ASSETS_DIRTY);
+      if (assetsDirty === true) {
+        AppStorage.setOrCreate(KEY_ASSETS_DIRTY, false);
+      }
+      this.loadMyAssets(assetsDirty === true);
     }
   }
 
@@ -1114,14 +1173,14 @@ struct Index {
   }
 
   @Builder
-  private renderMineEntryRow(title: string, subtitle: string, onTap: () => void) {
+  private renderMineEntryRow(title: string, subtitle: string, onTap: () => void, isNoticeRow: boolean = false) {
     Row({ space: 12 }) {
       Column({ space: 3 }) {
         Text(title)
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
           .fontColor(getTheme(this.isDark).textPrimary)
-        Text(subtitle)
+        Text(isNoticeRow ? this.noticeEntrySubtitle() : subtitle)
           .fontSize(12)
           .fontColor(getTheme(this.isDark).textSecondary)
       }
@@ -1236,10 +1295,11 @@ struct Index {
 
             this.renderMineEntryRow(
               '消息通知与私信',
-              this.noticeEntrySubtitle(),
+              '',
               () => {
                 this.openNotifications();
-              }
+              },
+              true
             )
 
             this.renderMineEntryRow(
@@ -1329,7 +1389,7 @@ struct Index {
   }
 
   @Builder
-  private renderBottomTab(index: number, label: string, badgeCount: number = 0) {
+  private renderBottomTab(index: number, label: string) {
     Column({ space: 4 }) {
       Divider()
         .width(24)
@@ -1344,8 +1404,8 @@ struct Index {
               ? getTheme(this.isDark).accent
               : getTheme(this.isDark).textSecondary
           )
-        if (badgeCount > 0) {
-          Text(formatNoticeUnreadBadge(badgeCount))
+        if (index === 3 && getVisibleUnreadTotal(this.noticeCount) > 0) {
+          Text(formatNoticeUnreadBadge(getVisibleUnreadTotal(this.noticeCount)))
             .fontSize(9)
             .fontColor(Color.White)
             .backgroundColor(getTheme(this.isDark).badgeBg)
@@ -1450,7 +1510,7 @@ struct Index {
         .width('100%')
         .padding({ left: 16, right: 16, top: 12, bottom: 12 })
 
-        Tabs({ barPosition: BarPosition.End, index: 0, controller: this.tabsController }) {
+        Tabs({ barPosition: BarPosition.End, index: this.activeTab, controller: this.tabsController }) {
           TabContent() {
             Column() {
               this.renderAllForumsTab()
@@ -1499,7 +1559,7 @@ struct Index {
           this.renderBottomTab(0, '版块')
           this.renderBottomTab(1, '热帖')
           this.renderBottomTab(2, '常用')
-          this.renderBottomTab(3, '我的', getVisibleUnreadTotal(this.noticeCount))
+          this.renderBottomTab(3, '我的')
         }
         .width('100%')
         .backgroundColor(getTheme(this.isDark).tabBarBg)

@@ -33,6 +33,7 @@ export struct LoginPage {
     this.disappeared = true;
     this.password = '';
     this.cookieInput = '';
+    this.resetTwoWay();
   }
 
   private async doLogin(): Promise<void> {
@@ -65,8 +66,8 @@ export struct LoginPage {
       if (this.disappeared) {
         return;
       }
-      // 网络超时时保留密码方便直接重试；鉴权错误清空密码防止误交
-      if (error instanceof ApiError && error.kind !== ErrorKind.NETWORK) {
+      // 仅在密码/账号鉴权错误时清空密码，网络或限流超时等保留输入便于直接重试
+      if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
         this.password = '';
       }
       const message = error instanceof ApiError ? error.message : '登录失败，请稍后重试。';
@@ -255,6 +256,7 @@ export struct LoginPage {
                   placeholder: '邮箱或手机号',
                   text: this.email
                 })
+                  .type(InputType.Normal)
                   .height(42)
                   .fontSize(14)
                   .fontColor(getTheme(this.isDark).textPrimary)
@@ -262,6 +264,9 @@ export struct LoginPage {
                   .backgroundColor(getTheme(this.isDark).inputBg)
                   .onChange((value: string) => {
                     this.email = value;
+                    if (this.twoWayToken.length > 0) {
+                      this.resetTwoWay();
+                    }
                   })
 
                 TextInput({
@@ -318,6 +323,9 @@ export struct LoginPage {
                 .width('100%')
                 .onClick(() => {
                   this.showCookieImport = !this.showCookieImport;
+                  if (this.showCookieImport && this.twoWayToken.length > 0) {
+                    this.resetTwoWay();
+                  }
                 })
 
                 if (this.showCookieImport) {

@@ -29,7 +29,7 @@ export struct ImageViewerOverlay {
   @State viewHeight: number = 720;
   @State loadedUrls: string[] = [];
   @State failedUrls: string[] = [];
-  @State retryCounter: number = 0;
+  @State perImageRetry: number[] = [];
 
   private pinchBaseScale: number = 1;
   private panBaseX: number = 0;
@@ -144,7 +144,22 @@ export struct ImageViewerOverlay {
     }
   }
 
-  private retryUrl(url: string): void {
+  private retryCountAt(idx: number): number {
+    return idx >= 0 && idx < this.perImageRetry.length ? this.perImageRetry[idx] : 0;
+  }
+
+  private sourceUrlFor(url: string, idx: number): string {
+    const count = this.retryCountAt(idx);
+    if (count <= 0) {
+      return url;
+    }
+    if (url.indexOf('?') >= 0 || url.indexOf('#') >= 0) {
+      return url;
+    }
+    return `${url}?_r=${count}`;
+  }
+
+  private retryUrl(url: string, idx: number): void {
     const nextF: string[] = [];
     for (const u of this.failedUrls) {
       if (u !== url) {
@@ -152,7 +167,13 @@ export struct ImageViewerOverlay {
       }
     }
     this.failedUrls = nextF;
-    this.retryCounter = this.retryCounter + 1;
+    const nextRetry: number[] = [];
+    const targetLen = Math.max(this.perImageRetry.length, idx + 1);
+    for (let i = 0; i < targetLen; i++) {
+      nextRetry.push(i < this.perImageRetry.length ? this.perImageRetry[i] : 0);
+    }
+    nextRetry[idx] = nextRetry[idx] + 1;
+    this.perImageRetry = nextRetry;
   }
 
   private currentMetaLabel(): string {
@@ -214,12 +235,12 @@ export struct ImageViewerOverlay {
                   .backgroundColor('#33FFFFFF')
                   .fontColor(Color.White)
                   .onClick(() => {
-                    this.retryUrl(item.url);
+                    this.retryUrl(item.url, idx);
                   })
               }
               .justifyContent(FlexAlign.Center)
             } else {
-              Image(item.url)
+              Image(this.sourceUrlFor(item.url, idx))
                 .width('100%')
                 .height('100%')
                 .objectFit(ImageFit.Contain)
@@ -308,11 +329,12 @@ export struct ImageViewerOverlay {
           .width('100%')
           .height('100%')
           .padding({ left: 8, right: 8 })
-        }, (item: ThreadImageItem, idx: number) => `${idx}_${item.pid}_${item.url}_${this.retryCounter}`)
+        }, (item: ThreadImageItem, idx: number) => `${idx}_${item.pid}_${item.url}_${this.retryCountAt(idx)}`)
       }
       .width('100%')
       .height('100%')
       .index(this.currentIndex)
+      .cachedCount(1)
       .loop(false)
       .indicator(false)
       .disableSwipe(this.scaleValue > 1.05)

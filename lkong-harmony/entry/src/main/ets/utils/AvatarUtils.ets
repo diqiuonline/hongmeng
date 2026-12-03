@@ -7,25 +7,33 @@ const FORUM_AVATAR_BASE = 'https://image.lkong.com/forumavatar/';
  * 构建龙空用户头像与版块头像 URL，并处理 HTML 实体与搜索结果 <em> 高亮标签。
  */
 
+function normalizeExternalAssetUrl(trimmed: string): string {
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('https://')) {
+    return 'https://' + trimmed.substring(8);
+  }
+  if (lower.startsWith('http://')) {
+    if (lower.startsWith('http://image.lkong.com/') || lower.startsWith('http://images.lkong.com/')) {
+      return 'https://' + trimmed.substring(7);
+    }
+    return 'http://' + trimmed.substring(7);
+  }
+  if (trimmed.startsWith('//')) {
+    return `https:${trimmed}`;
+  }
+  return '';
+}
+
 export function buildUserAvatarUrl(uid: number, avatar: string): string {
   const trimmed = avatar.trim();
   if (trimmed.length === 0) {
     return '';
   }
-  if (trimmed.startsWith('https://')) {
-    return trimmed;
+  const absolute = normalizeExternalAssetUrl(trimmed);
+  if (absolute.length > 0) {
+    return absolute;
   }
-  if (trimmed.startsWith('http://')) {
-    if (trimmed.toLowerCase().startsWith('http://image.lkong.com/') ||
-      trimmed.toLowerCase().startsWith('http://images.lkong.com/')) {
-      return 'https://' + trimmed.substring(7);
-    }
-    return trimmed;
-  }
-  if (trimmed.startsWith('//')) {
-    return `https:${trimmed}`;
-  }
-  if (uid <= 0) {
+  if (trimmed.startsWith('/') || uid <= 0) {
     return '';
   }
   return `${USER_AVATAR_BASE}${uid}/${trimmed}`;
@@ -36,20 +44,11 @@ export function buildForumAvatarUrl(fid: number, avatar: string): string {
   if (trimmed.length === 0) {
     return '';
   }
-  if (trimmed.startsWith('https://')) {
-    return trimmed;
+  const absolute = normalizeExternalAssetUrl(trimmed);
+  if (absolute.length > 0) {
+    return absolute;
   }
-  if (trimmed.startsWith('http://')) {
-    if (trimmed.toLowerCase().startsWith('http://image.lkong.com/') ||
-      trimmed.toLowerCase().startsWith('http://images.lkong.com/')) {
-      return 'https://' + trimmed.substring(7);
-    }
-    return trimmed;
-  }
-  if (trimmed.startsWith('//')) {
-    return `https:${trimmed}`;
-  }
-  if (fid <= 0) {
+  if (trimmed.startsWith('/') || fid <= 0) {
     return '';
   }
   return `${FORUM_AVATAR_BASE}${fid}/${trimmed}`;
@@ -60,18 +59,15 @@ export function buildBookCoverUrl(rawCover: string): string {
   if (trimmed.length === 0) {
     return '';
   }
-  if (trimmed.startsWith('https://')) {
-    return trimmed;
+  const absolute = normalizeExternalAssetUrl(trimmed);
+  if (absolute.length > 0) {
+    return absolute;
   }
-  if (trimmed.startsWith('http://')) {
-    if (trimmed.toLowerCase().startsWith('http://image.lkong.com/') ||
-      trimmed.toLowerCase().startsWith('http://images.lkong.com/')) {
-      return 'https://' + trimmed.substring(7);
-    }
-    return trimmed;
+  if (trimmed.startsWith('/images/')) {
+    return `https://images.lkong.com${trimmed}`;
   }
-  if (trimmed.startsWith('//')) {
-    return `https:${trimmed}`;
+  if (trimmed.startsWith('/')) {
+    return `https://www.lkong.com${trimmed}`;
   }
   return '';
 }
@@ -132,7 +128,10 @@ export function stripKnownHtmlTags(text: string): string {
   if (text.length === 0 || !text.includes('<')) {
     return text;
   }
-  return text.replace(
+  let cleaned = text.replace(/<!--[\s\S]*?-->/g, '');
+  cleaned = cleaned.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+  cleaned = cleaned.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
+  return cleaned.replace(
     /<\/?(?:a|b|strong|i|em|u|s|del|strike|span|div|p|br|hr|img|blockquote|pre|code|ul|ol|li|h[1-6]|font|table|tr|td|th|tbody|thead|mark|sup|sub|small|center|script|style)(?:\s[^>]*)?\/?>/gi,
     ''
   );

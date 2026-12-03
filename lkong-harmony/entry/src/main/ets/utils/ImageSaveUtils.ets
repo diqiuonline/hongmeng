@@ -1,41 +1,43 @@
 import { common } from '@kit.AbilityKit';
-import { fileIo } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { ApiError, ErrorKind } from '../model/Models';
 import { HttpClient } from '../network/HttpClient';
 import { detectImageFormat } from './ImageFormatUtils';
 
 export function detectImageExtension(buffer: ArrayBuffer, url: string): string {
-  return detectImageFormat(buffer, url).ext;
+  return detectImageFormat(buffer, url).rawExt;
 }
 
 /**
- * 配合系统 SaveButton 安全控件免存储写权限异步保存图片至系统相册。
+ * 配合系统 SaveButton 安全控件免存储写权限原子保存图片至系统相册，并确保释放 PhotoAccessHelper 句柄。
  */
 export async function saveImageUrlToGallery(context: common.Context, imageUrl: string): Promise<void> {
   const buffer = await HttpClient.getInstance().downloadImage(imageUrl);
-  const ext = detectImageExtension(buffer, imageUrl);
+  const spec = detectImageFormat(buffer, imageUrl);
   const helper = photoAccessHelper.getPhotoAccessHelper(context);
-  const assetUri = await helper.createAsset(photoAccessHelper.PhotoType.IMAGE, ext);
-  let file: fileIo.File | null = null;
-  let writeSucceeded = false;
   try {
-    file = await fileIo.open(assetUri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
-    await fileIo.write(file.fd, buffer);
-    writeSucceeded = true;
-  } finally {
-    if (file !== null) {
-      try {
-        await fileIo.close(file);
-      } catch (closeErr) {
-        // 忽略关闭异常。
-      }
+    const request = photoAccessHelper.MediaAssetChangeRequest.createAssetRequest(
+      context,
+      photoAccessHelper.PhotoType.IMAGE,
+      spec.rawExt
+    );
+    request.addResource(photoAccessHelper.ResourceType.IMAGE_RESOURCE, buffer);
+    await helper.applyChanges(request);
+  } catch (error) {
+    if (error instanceof ApiError) {
+      throw error;
     }
-    if (!writeSucceeded) {
-      try {
-        await fileIo.unlink(assetUri);
-      } catch (cleanupErr) {
-        // 忽略清理占位文件异常。
-      }
+    const errRec = error as Record<string, Object>;
+    const code = typeof errRec['code'] === 'number' ? (errRec['code'] as number) : 0;
+    if (code === 201) {
+      throw new ApiError(ErrorKind.UNKNOWN, '保存授权已超时，请再次点击保存重试。');
+    }
+    throw new ApiError(ErrorKind.UNKNOWN, code > 0 ? `保存图片失败（错误码 ${code}）` : '保存图片失败，请稍后重试。');
+  } finally {
+    try {
+      await helper.release();
+    } catch (releaseErr) {
+      // 忽略媒体库句柄释放异常。
     }
   }
 }

@@ -8,7 +8,7 @@
 
 | 项目 | 目录 | 包名 | 版本 | 文档 |
 |---|---|---|---|---|
-| **龙空 HarmonyOS 客户端** | [`lkong-harmony/`](./lkong-harmony/) | `com.nihaoa.lkong` | `1.6.2` | [README](./lkong-harmony/README.md) · [更新日志](./lkong-harmony/CHANGELOG.md) |
+| **龙空 HarmonyOS 客户端** | [`lkong-harmony/`](./lkong-harmony/) | `com.nihaoa.lkong` | `1.7.0` | [README](./lkong-harmony/README.md) · [更新日志](./lkong-harmony/CHANGELOG.md) |
 | **AI 对话助手** | [`deepseek/`](./deepseek/) | `com.nihaoa.aichat` | `1.2.0` | [README](./deepseek/README.md) |
 
 ### 龙空 HarmonyOS 客户端

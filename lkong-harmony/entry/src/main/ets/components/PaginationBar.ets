@@ -67,7 +67,8 @@ export struct PaginationBar {
           .fontSize(12)
           .height(34)
           .backgroundColor(getTheme(this.isDark).cardBg)
-          .fontColor(getTheme(this.isDark).textPrimary)
+          .fontColor(this.loading ? getTheme(this.isDark).disabledBtnText : getTheme(this.isDark).textPrimary)
+          .enabled(!this.loading)
           .onClick(() => {
             this.onJumpClick();
           })

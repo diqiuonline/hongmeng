@@ -1,5 +1,6 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import { BlockKind, InlineKind, PollItem, PostBlock, PostInline, PostRateItem } from '../model/Models';
+import { safeAvatarInitial } from '../utils/AvatarUtils';
 import { parsePostBlocks, renderPostContent, renderPostSummary } from '../utils/ContentUtils';
 import { formatTime } from '../utils/TimeUtils';
 import { formatLongjingAmount } from '../utils/UiUtils';
@@ -23,6 +24,7 @@ export struct PostCard {
   @Prop floor: string = '';
   @Prop authorName: string = '';
   @Prop authorId: number = 0;
+  @Prop @Watch('onAuthorAvatarChange') authorAvatarUrl: string = '';
   @Prop postTime: string = '';
   @Prop @Watch('onContentChange') contentHtml: string = '';
   @Prop isAuthor: boolean = false;
@@ -74,6 +76,11 @@ export struct PostCard {
   @State quoteExpanded: boolean = false;
   @State ratesExpanded: boolean = false;
   @State unmasked: boolean = false;
+  @State authorAvatarFailed: boolean = false;
+
+  onAuthorAvatarChange(): void {
+    this.authorAvatarFailed = false;
+  }
 
   aboutToAppear(): void {
     this.refreshBlocks();
@@ -239,6 +246,36 @@ export struct PostCard {
       Column({ space: 8 }) {
         if (this.showHeader) {
           Row({ space: 8 }) {
+            if (this.authorAvatarUrl.length > 0 && !this.authorAvatarFailed) {
+              Image(this.authorAvatarUrl)
+                .width(24)
+                .height(24)
+                .borderRadius(12)
+                .objectFit(ImageFit.Cover)
+                .onError(() => {
+                  this.authorAvatarFailed = true;
+                })
+                .onClick(() => {
+                  if (this.authorId > 0) {
+                    this.onAuthorClick(this.authorId, this.authorName);
+                  }
+                })
+            } else {
+              Text(safeAvatarInitial(this.authorName.length > 0 ? this.authorName : '匿'))
+                .width(24)
+                .height(24)
+                .borderRadius(12)
+                .backgroundColor(getTheme(this.isDark).accentBg)
+                .fontColor(getTheme(this.isDark).accent)
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .textAlign(TextAlign.Center)
+                .onClick(() => {
+                  if (this.authorId > 0) {
+                    this.onAuthorClick(this.authorId, this.authorName);
+                  }
+                })
+            }
             Text(this.floor.length > 0 ? `${this.floor} 楼` : '楼主')
               .fontSize(12)
               .fontColor(getTheme(this.isDark).accent)

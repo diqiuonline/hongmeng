@@ -1,6 +1,7 @@
 import { PollItem } from '../model/Models';
-import { formatTime } from '../utils/TimeUtils';
+import { formatDateTime } from '../utils/TimeUtils';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
+import { showToast } from '../utils/UiUtils';
 
 /**
  * 龙空官方楼层投票卡片：展示单选/多选选项、投票进度条与票数占比，并支持原生提交 votePoll。
@@ -100,6 +101,7 @@ export struct PollCard {
       }
     } else {
       if (this.selectedIndices.length >= maxSelect) {
+        showToast(this.getUIContext(), `最多只能选择 ${maxSelect} 项`);
         return;
       }
       for (const v of this.selectedIndices) {
@@ -139,7 +141,7 @@ export struct PollCard {
             .fontSize(11)
             .fontColor(getTheme(this.isDark).dangerText)
         } else if (this.poll.endTime.length > 0) {
-          Text(`截止 ${formatTime(this.poll.endTime)}`)
+          Text(`截止 ${formatDateTime(this.poll.endTime)}`)
             .fontSize(11)
             .fontColor(getTheme(this.isDark).textMuted)
         }
@@ -197,7 +199,9 @@ export struct PollCard {
                   .width(`${Math.max(0, Math.min(100, this.optionPercent(idx)))}%`)
                   .height(5)
                   .backgroundColor(
-                    this.isMyVotedOption(idx) ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).accent
+                    this.isMyVotedOption(idx)
+                      ? (this.isDark ? getTheme(this.isDark).accent : getTheme(this.isDark).accentSolid)
+                      : (this.isDark ? '#3A6EA8' : getTheme(this.isDark).accent)
                   )
                   .borderRadius(3)
               }

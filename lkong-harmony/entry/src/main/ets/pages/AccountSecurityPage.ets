@@ -3,6 +3,7 @@ import { LkongApi } from '../network/LkongApi';
 import { CookieStore } from '../store/CookieStore';
 import { DisplayPrefs } from '../store/DisplayPrefs';
 import { StateView } from '../components/StateView';
+import { KEY_SESSION_EPOCH } from '../utils/AppConfig';
 import { AppNavigator, Routes } from '../utils/AppRouter';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
 import { getHostContext, showToast } from '../utils/UiUtils';
@@ -17,6 +18,9 @@ const GENDER_OPTIONS: GenderOption[] = [
   { value: 1, label: '男' },
   { value: 2, label: '女' }
 ];
+
+const EMAIL_PATTERN: RegExp = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PHONE_PATTERN: RegExp = /^(?:1\d{10}|\+?\d{7,15})$/;
 
 /**
  * 账号与安全页：支持性别修改，以及基于官方两步身份验证（发送/核验身份验证码 -> key）的
@@ -49,7 +53,9 @@ export struct AccountSecurityPage {
   @State submittingChange: boolean = false;
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
+  @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChange') sessionEpoch: number = 0;
 
+  private mainScroller: Scroller = new Scroller();
   private bootstrapped: boolean = false;
   private disappeared: boolean = false;
   private identityTimerId: number = -1;
@@ -64,6 +70,40 @@ export struct AccountSecurityPage {
     this.newPassword = '';
     this.confirmPassword = '';
     this.stopTimers();
+  }
+
+  onSessionEpochChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    this.cancelAction();
+    this.stopTimers();
+    this.identityCooldown = 0;
+    this.newCodeCooldown = 0;
+    this.loadBindInfo();
+  }
+
+  private scrollActionIntoView(): void {
+    setTimeout(() => {
+      if (!this.disappeared) {
+        this.mainScroller.scrollEdge(Edge.Bottom);
+      }
+    }, 60);
+  }
+
+  private handleActionError(error: Object | Error | undefined | null, fallbackMsg: string): void {
+    if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+      this.cancelAction();
+      this.stopTimers();
+      this.identityCooldown = 0;
+      this.newCodeCooldown = 0;
+      this.newPassword = '';
+      this.confirmPassword = '';
+      showToast(this.getUIContext(), error.message);
+      AppNavigator.getInstance().push(Routes.LOGIN);
+      return;
+    }
+    showToast(this.getUIContext(), error instanceof ApiError ? error.message : fallbackMsg);
   }
 
   private stopTimers(): void {
@@ -185,7 +225,7 @@ export struct AccountSecurityPage {
       if (this.disappeared) {
         return;
       }
-      showToast(this.getUIContext(), error instanceof ApiError ? error.message : '修改失败，请重试');
+      this.handleActionError(error, '修改失败，请重试');
     } finally {
       if (!this.disappeared) {
         this.genderSubmitting = false;
@@ -194,6 +234,15 @@ export struct AccountSecurityPage {
   }
 
   private startAction(action: string): void {
+    if (this.info !== null && this.info.phone.length === 0 && this.info.email.length === 0) {
+      showToast(this.getUIContext(), '当前账号未绑定手机或邮箱，暂无法进行身份验证');
+      return;
+    }
+    if (this.activeAction !== action) {
+      this.stopTimers();
+      this.identityCooldown = 0;
+      this.newCodeCooldown = 0;
+    }
     this.activeAction = action;
     this.identityCode = '';
     this.verifyKey = '';
@@ -208,6 +257,7 @@ export struct AccountSecurityPage {
         this.verifyChannel = 'email';
       }
     }
+    this.scrollActionIntoView();
   }
 
   private cancelAction(): void {
@@ -218,10 +268,24 @@ export struct AccountSecurityPage {
     this.confirmPassword = '';
     this.newTargetInput = '';
     this.newTargetCode = '';
+    this.stopTimers();
+    this.identityCooldown = 0;
+    this.newCodeCooldown = 0;
+  }
+
+  private hasBoundChannel(channel: string): boolean {
+    if (this.info === null) {
+      return false;
+    }
+    return channel === 'phone' ? this.info.phone.length > 0 : this.info.email.length > 0;
   }
 
   private async sendIdentityCode(): Promise<void> {
     if (this.sendingIdentityCode || this.identityCooldown > 0) {
+      return;
+    }
+    if (!this.hasBoundChannel(this.verifyChannel)) {
+      showToast(this.getUIContext(), this.verifyChannel === 'phone' ? '当前账号未绑定手机号' : '当前账号未绑定邮箱');
       return;
     }
     this.sendingIdentityCode = true;
@@ -243,7 +307,7 @@ export struct AccountSecurityPage {
       if (this.disappeared) {
         return;
       }
-      showToast(this.getUIContext(), error instanceof ApiError ? error.message : '发送验证码失败');
+      this.handleActionError(error, '发送验证码失败');
     } finally {
       if (!this.disappeared) {
         this.sendingIdentityCode = false;
@@ -268,16 +332,32 @@ export struct AccountSecurityPage {
       }
       this.verifyKey = key;
       showToast(this.getUIContext(), '身份验证通过，请完成下一步');
+      this.scrollActionIntoView();
     } catch (error) {
       if (this.disappeared) {
         return;
       }
-      showToast(this.getUIContext(), error instanceof ApiError ? error.message : '身份验证失败，请核对验证码');
+      this.handleActionError(error, '身份验证失败，请核对验证码');
     } finally {
       if (!this.disappeared) {
         this.verifyingIdentity = false;
       }
     }
+  }
+
+  private validateTargetInput(target: string): boolean {
+    if (this.activeAction === 'email') {
+      if (!EMAIL_PATTERN.test(target)) {
+        showToast(this.getUIContext(), '请输入格式正确的邮箱地址');
+        return false;
+      }
+      return true;
+    }
+    if (!PHONE_PATTERN.test(target)) {
+      showToast(this.getUIContext(), '请输入有效的手机号码');
+      return false;
+    }
+    return true;
   }
 
   private async sendNewTargetCode(): Promise<void> {
@@ -287,6 +367,9 @@ export struct AccountSecurityPage {
     const target = this.newTargetInput.trim();
     if (target.length === 0) {
       showToast(this.getUIContext(), this.activeAction === 'email' ? '请输入新邮箱地址' : '请输入新手机号');
+      return;
+    }
+    if (!this.validateTargetInput(target)) {
       return;
     }
     this.sendingNewCode = true;
@@ -307,7 +390,7 @@ export struct AccountSecurityPage {
       if (this.disappeared) {
         return;
       }
-      showToast(this.getUIContext(), error instanceof ApiError ? error.message : '发送验证码失败');
+      this.handleActionError(error, '发送验证码失败');
     } finally {
       if (!this.disappeared) {
         this.sendingNewCode = false;
@@ -335,6 +418,8 @@ export struct AccountSecurityPage {
           return;
         }
         if (ok) {
+          this.newPassword = '';
+          this.confirmPassword = '';
           this.cancelAction();
           showToast(this.getUIContext(), '密码修改成功');
         } else {
@@ -344,10 +429,8 @@ export struct AccountSecurityPage {
         if (this.disappeared) {
           return;
         }
-        showToast(this.getUIContext(), error instanceof ApiError ? error.message : '密码修改失败');
+        this.handleActionError(error, '密码修改失败');
       } finally {
-        this.newPassword = '';
-        this.confirmPassword = '';
         if (!this.disappeared) {
           this.submittingChange = false;
         }
@@ -359,6 +442,9 @@ export struct AccountSecurityPage {
     const code = this.newTargetCode.trim();
     if (target.length === 0 || code.length === 0) {
       showToast(this.getUIContext(), '请填写新绑定信息与验证码');
+      return;
+    }
+    if (!this.validateTargetInput(target)) {
       return;
     }
     this.submittingChange = true;
@@ -380,7 +466,7 @@ export struct AccountSecurityPage {
       if (this.disappeared) {
         return;
       }
-      showToast(this.getUIContext(), error instanceof ApiError ? error.message : '换绑失败，请核对信息');
+      this.handleActionError(error, '换绑失败，请核对信息');
     } finally {
       if (!this.disappeared) {
         this.submittingChange = false;
@@ -465,7 +551,7 @@ export struct AccountSecurityPage {
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
         } else {
-          Scroll() {
+          Scroll(this.mainScroller) {
             Column({ space: 12 }) {
               Column({ space: 8 }) {
                 Text('基本资料')
@@ -636,6 +722,11 @@ export struct AccountSecurityPage {
                             if (this.verifyChannel !== 'phone') {
                               this.verifyChannel = 'phone';
                               this.identityCode = '';
+                              this.identityCooldown = 0;
+                              if (this.identityTimerId >= 0) {
+                                clearInterval(this.identityTimerId);
+                                this.identityTimerId = -1;
+                              }
                             }
                           })
                       }
@@ -652,6 +743,11 @@ export struct AccountSecurityPage {
                             if (this.verifyChannel !== 'email') {
                               this.verifyChannel = 'email';
                               this.identityCode = '';
+                              this.identityCooldown = 0;
+                              if (this.identityTimerId >= 0) {
+                                clearInterval(this.identityTimerId);
+                                this.identityTimerId = -1;
+                              }
                             }
                           })
                       }

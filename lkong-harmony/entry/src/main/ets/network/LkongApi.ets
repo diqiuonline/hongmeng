@@ -46,12 +46,16 @@ import {
   UserProfilePageData
 } from '../model/Models';
 import { BlocklistPrefs } from '../store/BlocklistPrefs';
-import { CookieStore, extractEggSession } from '../store/CookieStore';
+import { CookieStore, extractEggSession, normalizeCookie } from '../store/CookieStore';
 import { DraftPrefs } from '../store/DraftPrefs';
 import { ForumOrderPrefs } from '../store/ForumOrderPrefs';
 import { PunchPrefs } from '../store/PunchPrefs';
+import { ReadingHistoryPrefs } from '../store/ReadingHistoryPrefs';
 import {
   AppConfig,
+  KEY_ASSETS_DIRTY,
+  KEY_BOOK_DATA_DIRTY,
+  KEY_FAVORITES_DIRTY,
   KEY_FORUM_REFRESH_FID,
   KEY_NOTICE_COUNT_DIRTY,
   KEY_PM_LIST_DIRTY,
@@ -501,11 +505,34 @@ export interface BookReviewLikeState {
 export class LkongApi {
   private static instance: LkongApi = new LkongApi();
   private currentUser: CurrentUser | null = null;
+  private authExpiring: boolean = false;
 
   private constructor() {
     GraphqlClient.getInstance().setOnAuthExpired(() => {
-      this.currentUser = null;
+      this.handleAuthExpired();
     });
+  }
+
+  private handleAuthExpired(): void {
+    this.currentUser = null;
+    if (this.authExpiring || !CookieStore.getInstance().hasCookie()) {
+      return;
+    }
+    this.authExpiring = true;
+    this.logoutAndClearSession(undefined, false).catch(() => {
+    }).finally(() => {
+      this.authExpiring = false;
+    });
+  }
+
+  private resetDirtyFlags(): void {
+    AppStorage.setOrCreate(KEY_NOTICE_COUNT_DIRTY, false);
+    AppStorage.setOrCreate(KEY_PM_LIST_DIRTY, false);
+    AppStorage.setOrCreate(KEY_FORUM_REFRESH_FID, 0);
+    AppStorage.setOrCreate(KEY_THREAD_REFRESH_TID, 0);
+    AppStorage.setOrCreate(KEY_ASSETS_DIRTY, false);
+    AppStorage.setOrCreate(KEY_FAVORITES_DIRTY, false);
+    AppStorage.setOrCreate(KEY_BOOK_DATA_DIRTY, false);
   }
 
   static getInstance(): LkongApi {
@@ -543,6 +570,7 @@ export class LkongApi {
       await DraftPrefs.getInstance().ensureInit(context);
       await ForumOrderPrefs.getInstance().ensureInit(context);
       await BlocklistPrefs.getInstance().ensureInit(context);
+      await ReadingHistoryPrefs.getInstance().ensureInit(context);
     }
     await CookieStore.getInstance().clearCookie();
     this.currentUser = null;
@@ -550,10 +578,8 @@ export class LkongApi {
     await DraftPrefs.getInstance().clearAll();
     await ForumOrderPrefs.getInstance().clearSearchHistory();
     await BlocklistPrefs.getInstance().clearCloudCache();
-    AppStorage.setOrCreate(KEY_NOTICE_COUNT_DIRTY, false);
-    AppStorage.setOrCreate(KEY_PM_LIST_DIRTY, false);
-    AppStorage.setOrCreate(KEY_FORUM_REFRESH_FID, 0);
-    AppStorage.setOrCreate(KEY_THREAD_REFRESH_TID, 0);
+    await ReadingHistoryPrefs.getInstance().clearAll();
+    this.resetDirtyFlags();
     this.bumpSessionEpoch();
   }
 
@@ -572,7 +598,11 @@ export class LkongApi {
     if (prevUid !== uid) {
       await PunchPrefs.getInstance().clearRuntimeState();
       await BlocklistPrefs.getInstance().clearCloudCache();
+      if (prevUid > 0) {
+        await ReadingHistoryPrefs.getInstance().clearAll();
+      }
     }
+    this.resetDirtyFlags();
     this.bumpSessionEpoch();
   }
 
@@ -630,24 +660,24 @@ export class LkongApi {
   }
 
   /**
-   * 通过外部粘贴的 Cookie 验证并导入登录态。
+   * 通过外部粘贴的 Cookie 验证并导入登录态：先提取 EGG_SESS 并在不覆盖原有会话的情况下探测，
+   * 仅验证有效后再原子切换会话，避免失败销毁原有登录态。
    */
   async importCookieAndVerify(rawCookie: string): Promise<CurrentUser> {
-    await CookieStore.getInstance().setCookie(rawCookie);
+    const normalized = normalizeCookie(rawCookie);
+    const eggCookie = extractEggSession(normalized);
+    if (eggCookie.length === 0) {
+      throw new ApiError(ErrorKind.AUTH, '未在输入内容中找到有效的 EGG_SESS 会话令牌。');
+    }
     try {
-      const home = await this.getHomeData();
+      const home = await this.getHomeData(undefined, eggCookie);
       if (home.me.uid <= 0) {
-        await CookieStore.getInstance().clearCookie();
-        this.currentUser = null;
         throw new ApiError(ErrorKind.AUTH, '该 Cookie 无效或已过期，请检查后重试。');
       }
-      await PunchPrefs.getInstance().clearRuntimeState();
-      await BlocklistPrefs.getInstance().clearCloudCache();
-      this.bumpSessionEpoch();
+      await this.afterLoginSuccess(eggCookie, home.me.uid, home.me.name);
+      this.currentUser = home.me;
       return home.me;
     } catch (error) {
-      await CookieStore.getInstance().clearCookie();
-      this.currentUser = null;
       if (error instanceof ApiError) {
         throw error;
       }
@@ -657,12 +687,13 @@ export class LkongApi {
 
   /**
    * GetMe 在未登录时也能返回 commonNavbars；登录后同时返回当前用户信息 me。
-   * 对比请求前后的 Cookie，避免并发登录刚完成后被旧的未登录 GetMe 响应清空 currentUser。
+   * 对比请求前后的 KEY_SESSION_EPOCH，既允许滑动续期写入新 EGG_SESS，又能防止并发换号/登出误写 currentUser。
    */
-  async getHomeData(shouldContinue?: () => boolean): Promise<HomeData> {
-    const cookieBefore = CookieStore.getInstance().getCookie();
+  async getHomeData(shouldContinue?: () => boolean, overrideCookie?: string): Promise<HomeData> {
+    const rawBefore = AppStorage.get<number>(KEY_SESSION_EPOCH);
+    const epochBefore = rawBefore === undefined ? 0 : rawBefore;
     const emptyVariables: Record<string, Object> = {};
-    const opts: GraphqlRequestOptions = { shouldContinue: shouldContinue };
+    const opts: GraphqlRequestOptions = { shouldContinue: shouldContinue, overrideCookie: overrideCookie };
     const result = await GraphqlClient.getInstance().request(
       'GetMe',
       emptyVariables,
@@ -671,12 +702,15 @@ export class LkongApi {
       opts
     );
     const home = parseHomeData(result.data);
-    const cookieAfter = CookieStore.getInstance().getCookie();
-    if (cookieBefore === cookieAfter) {
-      if (home.me.uid > 0 && cookieAfter.length > 0) {
-        this.currentUser = home.me;
-      } else {
-        this.currentUser = null;
+    if (overrideCookie === undefined || overrideCookie.length === 0) {
+      const rawAfter = AppStorage.get<number>(KEY_SESSION_EPOCH);
+      const epochAfter = rawAfter === undefined ? 0 : rawAfter;
+      if (epochBefore === epochAfter) {
+        if (home.me.uid > 0 && CookieStore.getInstance().hasCookie()) {
+          this.currentUser = home.me;
+        } else {
+          this.currentUser = null;
+        }
       }
     }
     return home;
@@ -1275,6 +1309,8 @@ export class LkongApi {
 
   async getUserBlacklist(page: number = 1): Promise<BlacklistUserItem[]> {
     const safePage = page < 1 ? 1 : page;
+    const rawBefore = AppStorage.get<number>(KEY_SESSION_EPOCH);
+    const epochBefore = rawBefore === undefined ? 0 : rawBefore;
     const variables: BlacklistPageVariables = { page: safePage };
     const result = await GraphqlClient.getInstance().request(
       'GetBlackList',
@@ -1283,9 +1319,16 @@ export class LkongApi {
       true
     );
     const list = parseBlacklistUsers(result.data);
-    if (safePage === 1) {
-      BlocklistPrefs.getInstance().replaceCloudBlockedUsers(list).catch(() => {
-      });
+    const rawAfter = AppStorage.get<number>(KEY_SESSION_EPOCH);
+    const epochAfter = rawAfter === undefined ? 0 : rawAfter;
+    if (epochBefore === epochAfter && CookieStore.getInstance().hasCookie()) {
+      if (safePage === 1) {
+        BlocklistPrefs.getInstance().replaceCloudBlockedUsers(list).catch(() => {
+        });
+      } else if (list.length > 0) {
+        BlocklistPrefs.getInstance().mergeCloudBlockedUsers(list).catch(() => {
+        });
+      }
     }
     return list;
   }
@@ -1349,6 +1392,10 @@ export class LkongApi {
     try {
       parsed = asRecord(JSON.parse(response.body) as Object);
     } catch (error) {
+      if (response.statusCode === 401) {
+        this.handleAuthExpired();
+        throw new ApiError(ErrorKind.AUTH, '登录态已失效，请重新登录后再上传图片。', response.statusCode);
+      }
       if (response.statusCode !== 200) {
         throw new ApiError(ErrorKind.HTTP, `图片上传失败（HTTP ${response.statusCode}）`, response.statusCode);
       }
@@ -1358,10 +1405,17 @@ export class LkongApi {
     const errMsg = pickString(parsed, ['error']);
     if (errMsg.length > 0) {
       const normalized = errMsg.toLowerCase();
-      if (normalized.includes('not login') || errMsg.includes('登录')) {
-        throw new ApiError(ErrorKind.AUTH, '登录态已失效，请重新登录后再上传图片。');
+      if (
+        normalized.includes('not login') ||
+        normalized.includes('unauthorized') ||
+        errMsg.includes('未登录') ||
+        errMsg.includes('请先登录') ||
+        errMsg.includes('登录')
+      ) {
+        this.handleAuthExpired();
+        throw new ApiError(ErrorKind.AUTH, '登录态已失效，请重新登录后再上传图片。', response.statusCode);
       }
-      throw new ApiError(ErrorKind.HTTP, errMsg);
+      throw new ApiError(ErrorKind.HTTP, errMsg, response.statusCode);
     }
 
     const key = pickString(parsed, ['key']);

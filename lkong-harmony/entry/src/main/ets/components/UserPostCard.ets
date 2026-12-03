@@ -2,6 +2,7 @@ import { UserPostItem } from '../model/Models';
 import { renderPostSummary } from '../utils/ContentUtils';
 import { formatTime } from '../utils/TimeUtils';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
+import { formatReviewStarScore } from '../utils/UiUtils';
 import { PostCard } from './PostCard';
 
 export function formatUserPostTypeLabel(typeName: string): string {
@@ -26,7 +27,7 @@ export function formatUserPostTypeLabel(typeName: string): string {
  */
 @Component
 export struct UserPostCard {
-  @Prop item: UserPostItem = {
+  @Prop @Watch('onItemChange') item: UserPostItem = {
     pid: '',
     tid: 0,
     title: '',
@@ -50,6 +51,8 @@ export struct UserPostCard {
   @Prop @Watch('onDefaultExpandedChange') defaultExpanded: boolean = false;
   onOpenThread: (item: UserPostItem) => void = () => {
   };
+  onOpenForum: (fid: number, name: string) => void = () => {
+  };
   onOpenBook: (bid: number, title: string) => void = () => {
   };
   onOpenImage: (item: UserPostItem, url: string) => void = () => {
@@ -61,9 +64,23 @@ export struct UserPostCard {
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
   @State expanded: boolean = false;
+  @State cachedSummary: string = '';
+  @State cachedQuoteSummary: string = '';
 
   aboutToAppear(): void {
     this.expanded = this.defaultExpanded;
+    this.refreshSummaries();
+  }
+
+  onItemChange(): void {
+    this.refreshSummaries();
+  }
+
+  private refreshSummaries(): void {
+    this.cachedSummary = renderPostSummary(this.item.contentHtml, 160);
+    this.cachedQuoteSummary = this.item.quoteContentHtml.length > 0
+      ? renderPostSummary(this.item.quoteContentHtml, 90)
+      : '';
   }
 
   onDefaultExpandedChange(): void {
@@ -71,13 +88,7 @@ export struct UserPostCard {
   }
 
   private displayScoreText(): string {
-    if (this.item.bookScore <= 0) {
-      return '';
-    }
-    if (this.item.bookScore > 10) {
-      return `${(this.item.bookScore / 10).toFixed(1)} 分`;
-    }
-    return `${this.item.bookScore} 星`;
+    return formatReviewStarScore(this.item.bookScore);
   }
 
   build() {
@@ -93,13 +104,18 @@ export struct UserPostCard {
         if (this.item.forumName.length > 0) {
           Text(this.item.forumName)
             .fontSize(10)
-            .fontColor(getTheme(this.isDark).textSecondary)
+            .fontColor(this.item.fid > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary)
             .backgroundColor(getTheme(this.isDark).surfaceMuted)
             .borderRadius(4)
             .padding({ left: 6, right: 6, top: 2, bottom: 2 })
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .constraintSize({ maxWidth: 110 })
+            .onClick(() => {
+              if (this.item.fid > 0) {
+                this.onOpenForum(this.item.fid, this.item.forumName);
+              }
+            })
         }
 
         if (this.displayScoreText().length > 0) {
@@ -155,11 +171,11 @@ export struct UserPostCard {
       }
 
       if (!this.expanded) {
-        if (this.item.quoteContentHtml.length > 0) {
+        if (this.cachedQuoteSummary.length > 0) {
           Text(
             this.item.quoteAuthorName.length > 0
-              ? `引用 @${this.item.quoteAuthorName}：${renderPostSummary(this.item.quoteContentHtml, 90)}`
-              : `引用：${renderPostSummary(this.item.quoteContentHtml, 90)}`
+              ? `引用 @${this.item.quoteAuthorName}：${this.cachedQuoteSummary}`
+              : `引用：${this.cachedQuoteSummary}`
           )
             .width('100%')
             .fontSize(12)
@@ -173,7 +189,7 @@ export struct UserPostCard {
             .borderRadius(6)
         }
 
-        Text(renderPostSummary(this.item.contentHtml, 160))
+        Text(this.cachedSummary)
           .width('100%')
           .fontSize(13)
           .lineHeight(20)

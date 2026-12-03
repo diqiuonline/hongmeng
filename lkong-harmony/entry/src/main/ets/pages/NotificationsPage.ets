@@ -32,7 +32,7 @@ import {
 import { formatNoticeUnreadBadge } from '../utils/PostComposerUtils';
 import { formatTime } from '../utils/TimeUtils';
 import { getTheme, KEY_IS_DARK } from '../utils/Theme';
-import { getHostContext, showToast } from '../utils/UiUtils';
+import { formatReviewStarScore, getHostContext, showToast } from '../utils/UiUtils';
 
 @Component
 struct NotifyAvatar {
@@ -144,11 +144,13 @@ export struct NotificationsPage {
   private rateSeq: number = 0;
   private fansSeq: number = 0;
   private pmSeq: number = 0;
+  private countsSeq: number = 0;
   private noticesFetching: boolean = false;
   private atMesFetching: boolean = false;
   private rateFetching: boolean = false;
   private fansFetching: boolean = false;
   private pmFetching: boolean = false;
+  private selfFollowBump: boolean = false;
 
   aboutToAppear(): void {
     this.bootstrap();
@@ -170,12 +172,48 @@ export struct NotificationsPage {
     if (!this.bootstrapped || this.disappeared) {
       return;
     }
+    if (this.selfFollowBump) {
+      this.selfFollowBump = false;
+      return;
+    }
     if (this.fansLoaded && !this.fansFetching && CookieStore.getInstance().hasCookie()) {
       this.loadFansNotices(false, true);
     }
   }
 
   private resetAllTabs(): void {
+    this.noticesSeq = this.noticesSeq + 1;
+    this.atMesSeq = this.atMesSeq + 1;
+    this.rateSeq = this.rateSeq + 1;
+    this.fansSeq = this.fansSeq + 1;
+    this.pmSeq = this.pmSeq + 1;
+    this.countsSeq = this.countsSeq + 1;
+
+    this.noticesFetching = false;
+    this.noticesLoading = false;
+    this.noticesRefreshing = false;
+    this.noticesLoadingMore = false;
+    this.atMesFetching = false;
+    this.atMesLoading = false;
+    this.atMesRefreshing = false;
+    this.atMesLoadingMore = false;
+    this.rateFetching = false;
+    this.rateLoading = false;
+    this.rateRefreshing = false;
+    this.rateLoadingMore = false;
+    this.fansFetching = false;
+    this.fansLoading = false;
+    this.fansRefreshing = false;
+    this.fansLoadingMore = false;
+    this.pmFetching = false;
+    this.pmLoading = false;
+    this.pmRefreshing = false;
+    this.pmLoadingMore = false;
+    this.followingUid = 0;
+    this.deletingPm = false;
+    this.detailNotice = null;
+    this.deletePmTarget = null;
+
     this.noticeCount = null;
     this.notices = [];
     this.noticesLoaded = false;
@@ -228,13 +266,15 @@ export struct NotificationsPage {
     if (this.disappeared) {
       return;
     }
+    const seq = this.countsSeq + 1;
+    this.countsSeq = seq;
     if (!CookieStore.getInstance().hasCookie()) {
       this.noticeCount = null;
       return;
     }
     try {
-      const counts = await LkongApi.getInstance().getNoticeCount(() => !this.disappeared);
-      if (this.disappeared) {
+      const counts = await LkongApi.getInstance().getNoticeCount(() => !this.disappeared && this.countsSeq === seq);
+      if (this.disappeared || this.countsSeq !== seq) {
         return;
       }
       this.noticeCount = counts;
@@ -347,9 +387,10 @@ export struct NotificationsPage {
     const seq = this.noticesSeq + 1;
     this.noticesSeq = seq;
     this.noticesFetching = true;
+    const prevCursor = loadMore ? this.noticesNextDate : '';
     try {
       const res = await LkongApi.getInstance().getNotices(
-        loadMore ? this.noticesNextDate : '',
+        prevCursor,
         () => !this.disappeared && this.noticesSeq === seq
       );
       if (this.disappeared || this.noticesSeq !== seq) {
@@ -376,7 +417,8 @@ export struct NotificationsPage {
         this.noticesLoaded = true;
         this.loadCounts();
       }
-      this.noticesHasMore = res.hasMore && res.nextDate.length > 0;
+      const cursorChanged = !loadMore || res.nextDate !== prevCursor;
+      this.noticesHasMore = res.hasMore && res.nextDate.length > 0 && cursorChanged;
       this.noticesNextDate = res.nextDate;
     } catch (error) {
       if (this.disappeared || this.noticesSeq !== seq) {
@@ -424,9 +466,10 @@ export struct NotificationsPage {
     const seq = this.atMesSeq + 1;
     this.atMesSeq = seq;
     this.atMesFetching = true;
+    const prevCursor = loadMore ? this.atMesNextDate : '';
     try {
       const res = await LkongApi.getInstance().getAtMe(
-        loadMore ? this.atMesNextDate : '',
+        prevCursor,
         () => !this.disappeared && this.atMesSeq === seq
       );
       if (this.disappeared || this.atMesSeq !== seq) {
@@ -453,7 +496,8 @@ export struct NotificationsPage {
         this.atMesLoaded = true;
         this.loadCounts();
       }
-      this.atMesHasMore = res.hasMore && res.nextDate.length > 0;
+      const cursorChanged = !loadMore || res.nextDate !== prevCursor;
+      this.atMesHasMore = res.hasMore && res.nextDate.length > 0 && cursorChanged;
       this.atMesNextDate = res.nextDate;
     } catch (error) {
       if (this.disappeared || this.atMesSeq !== seq) {
@@ -501,9 +545,10 @@ export struct NotificationsPage {
     const seq = this.rateSeq + 1;
     this.rateSeq = seq;
     this.rateFetching = true;
+    const prevCursor = loadMore ? this.rateNextDate : '';
     try {
       const res = await LkongApi.getInstance().getRateNotices(
-        loadMore ? this.rateNextDate : '',
+        prevCursor,
         () => !this.disappeared && this.rateSeq === seq
       );
       if (this.disappeared || this.rateSeq !== seq) {
@@ -530,7 +575,8 @@ export struct NotificationsPage {
         this.rateLoaded = true;
         this.loadCounts();
       }
-      this.rateHasMore = res.hasMore && res.nextDate.length > 0;
+      const cursorChanged = !loadMore || res.nextDate !== prevCursor;
+      this.rateHasMore = res.hasMore && res.nextDate.length > 0 && cursorChanged;
       this.rateNextDate = res.nextDate;
     } catch (error) {
       if (this.disappeared || this.rateSeq !== seq) {
@@ -578,9 +624,10 @@ export struct NotificationsPage {
     const seq = this.fansSeq + 1;
     this.fansSeq = seq;
     this.fansFetching = true;
+    const prevCursor = loadMore ? this.fansNextDate : '';
     try {
       const res = await LkongApi.getInstance().getFansNotices(
-        loadMore ? this.fansNextDate : '',
+        prevCursor,
         () => !this.disappeared && this.fansSeq === seq
       );
       if (this.disappeared || this.fansSeq !== seq) {
@@ -605,7 +652,8 @@ export struct NotificationsPage {
         this.fansLoaded = true;
         this.loadCounts();
       }
-      this.fansHasMore = res.hasMore && res.nextDate.length > 0;
+      const cursorChanged = !loadMore || res.nextDate !== prevCursor;
+      this.fansHasMore = res.hasMore && res.nextDate.length > 0 && cursorChanged;
       this.fansNextDate = res.nextDate;
     } catch (error) {
       if (this.disappeared || this.fansSeq !== seq) {
@@ -653,9 +701,10 @@ export struct NotificationsPage {
     const seq = this.pmSeq + 1;
     this.pmSeq = seq;
     this.pmFetching = true;
+    const prevCursor = loadMore ? this.pmNextDate : '';
     try {
       const res = await LkongApi.getInstance().getPmConversations(
-        loadMore ? this.pmNextDate : '',
+        prevCursor,
         () => !this.disappeared && this.pmSeq === seq
       );
       if (this.disappeared || this.pmSeq !== seq) {
@@ -680,7 +729,8 @@ export struct NotificationsPage {
         this.pmLoaded = true;
         this.loadCounts();
       }
-      this.pmHasMore = res.hasMore && res.nextDate.length > 0;
+      const cursorChanged = !loadMore || res.nextDate !== prevCursor;
+      this.pmHasMore = res.hasMore && res.nextDate.length > 0 && cursorChanged;
       this.pmNextDate = res.nextDate;
     } catch (error) {
       if (this.disappeared || this.pmSeq !== seq) {
@@ -736,6 +786,9 @@ export struct NotificationsPage {
           }
         }
         this.fansNotices = nextList;
+        this.selfFollowBump = true;
+        const prevFollowSeq = AppStorage.get<number>(KEY_USER_FOLLOW_SEQ);
+        AppStorage.setOrCreate(KEY_USER_FOLLOW_SEQ, (prevFollowSeq === undefined ? 0 : prevFollowSeq) + 1);
         showToast(this.getUIContext(), nextFollow ? `已关注 ${fan.name}` : `已取消关注 ${fan.name}`);
       } else {
         showToast(this.getUIContext(), '操作未生效，请重试');
@@ -850,6 +903,23 @@ export struct NotificationsPage {
     } else {
       showToast(this.getUIContext(), '原帖可能已删除或暂不可访问');
     }
+  }
+
+  private formatNoticeSummary(item: NoticeItem): string {
+    let text = item.summary;
+    if (item.replyUsers.length === 2) {
+      const twoSuffix = `${item.replyUsers[0].name} 等 2 人`;
+      if (text.indexOf(twoSuffix) >= 0) {
+        text = text.replace(twoSuffix, `${item.replyUsers[0].name} 和 ${item.replyUsers[1].name}`);
+      }
+    }
+    if (item.fullContent.indexOf('\n原因：') >= 0 && text.indexOf('原因：') < 0) {
+      const reasonPart = item.fullContent.slice(item.fullContent.indexOf('\n原因：')).trim();
+      if (reasonPart.length > 0) {
+        text = `${text}\n${reasonPart}`;
+      }
+    }
+    return text;
   }
 
   private openUserProfile(uid: number, name: string): void {
@@ -977,10 +1047,10 @@ export struct NotificationsPage {
     } else {
       Refresh({ refreshing: $$this.noticesRefreshing }) {
         List({ space: 10 }) {
-          ForEach(this.notices, (item: NoticeItem, index: number) => {
+          ForEach(this.notices, (item: NoticeItem) => {
             ListItem() {
               Column({ space: 6 }) {
-                Text(item.summary)
+                Text(this.formatNoticeSummary(item))
                   .width('100%')
                   .fontSize(14)
                   .fontColor(getTheme(this.isDark).textPrimary)
@@ -1041,7 +1111,7 @@ export struct NotificationsPage {
                 this.handleNoticeTap(item);
               })
             }
-          }, (item: NoticeItem, index: number) => `${this.isDark ? 'd' : 'l'}_n_${item.id}_${index}`)
+          }, (item: NoticeItem) => `${this.isDark ? 'd' : 'l'}_n_${item.id}`)
 
           this.renderLoadMoreFooter(this.noticesHasMore, this.noticesLoadingMore, () => {
             this.loadNotices(true);
@@ -1135,7 +1205,41 @@ export struct NotificationsPage {
                 }
                 .width('100%')
 
-                if (item.title.length > 0) {
+                if (item.bookTitle.length > 0) {
+                  Row({ space: 6 }) {
+                    Text(`《${item.bookTitle}》`)
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(getTheme(this.isDark).accent)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .constraintSize({ maxWidth: 180 })
+                    if (item.bookAuthor.length > 0) {
+                      Text(item.bookAuthor)
+                        .fontSize(11)
+                        .fontColor(getTheme(this.isDark).textMuted)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .layoutWeight(1)
+                    } else {
+                      Blank()
+                    }
+                    if (formatReviewStarScore(item.bookScore).length > 0) {
+                      Text(formatReviewStarScore(item.bookScore))
+                        .fontSize(10)
+                        .fontColor(getTheme(this.isDark).bannerText)
+                        .backgroundColor(getTheme(this.isDark).bannerBg)
+                        .borderRadius(4)
+                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                    }
+                  }
+                  .width('100%')
+                  .onClick(() => {
+                    if (item.bookBid > 0) {
+                      this.openBookDetail(item.bookBid, item.bookTitle);
+                    }
+                  })
+                } else if (item.title.length > 0) {
                   Text(item.title)
                     .width('100%')
                     .fontSize(14)
@@ -1143,6 +1247,30 @@ export struct NotificationsPage {
                     .fontColor(getTheme(this.isDark).textPrimary)
                     .maxLines(2)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+
+                if (item.quoteContentHtml.length > 0) {
+                  Column({ space: 2 }) {
+                    if (item.quoteAuthorName.length > 0) {
+                      Text(`引用 @${item.quoteAuthorName}：`)
+                        .fontSize(11)
+                        .fontColor(getTheme(this.isDark).textMuted)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                    Text(renderPostSummary(item.quoteContentHtml, 100))
+                      .width('100%')
+                      .fontSize(12)
+                      .lineHeight(17)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                      .maxLines(2)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .width('100%')
+                  .padding(8)
+                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                  .borderRadius(8)
+                  .alignItems(HorizontalAlign.Start)
                 }
 
                 if (item.contentHtml.length > 0) {
@@ -1164,7 +1292,9 @@ export struct NotificationsPage {
                 this.handleAtMeTap(item);
               })
             }
-          }, (item: AtMeItem, index: number) => `${this.isDark ? 'd' : 'l'}_at_${item.pid}_${index}`)
+          }, (item: AtMeItem, index: number) =>
+            `${this.isDark ? 'd' : 'l'}_at_${item.pid.length > 0 ? item.pid : `i${index}`}_${item.tid}`
+          )
 
           this.renderLoadMoreFooter(this.atMesHasMore, this.atMesLoadingMore, () => {
             this.loadAtMes(true);
@@ -1226,6 +1356,9 @@ export struct NotificationsPage {
                     .fontColor(
                       item.userId > 0 ? getTheme(this.isDark).accent : getTheme(this.isDark).textPrimary
                     )
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .constraintSize({ maxWidth: 115 })
                     .onClick(() => {
                       this.openUserProfile(item.userId, item.userName);
                     })
@@ -1270,7 +1403,7 @@ export struct NotificationsPage {
               })
             }
           }, (item: RateNoticeItem, index: number) =>
-            `${this.isDark ? 'd' : 'l'}_r_${item.rid}_${item.pid}_${index}`
+            `${this.isDark ? 'd' : 'l'}_r_${item.rid.length > 0 ? item.rid : `i${index}`}_${item.pid}`
           )
 
           this.renderLoadMoreFooter(this.rateHasMore, this.rateLoadingMore, () => {
@@ -1323,7 +1456,7 @@ export struct NotificationsPage {
     } else {
       Refresh({ refreshing: $$this.fansRefreshing }) {
         List({ space: 10 }) {
-          ForEach(this.fansNotices, (item: FanNoticeItem, index: number) => {
+          ForEach(this.fansNotices, (item: FanNoticeItem) => {
             ListItem() {
               Row({ space: 10 }) {
                 NotifyAvatar({
@@ -1378,8 +1511,8 @@ export struct NotificationsPage {
                 this.openUserProfile(item.uid, item.name);
               })
             }
-          }, (item: FanNoticeItem, index: number) =>
-            `${this.isDark ? 'd' : 'l'}_fan_${item.uid}_${item.isFollow ? '1' : '0'}_${this.followingUid}_${index}`
+          }, (item: FanNoticeItem) =>
+            `${this.isDark ? 'd' : 'l'}_fan_${item.uid}_${item.isFollow ? '1' : '0'}_${this.followingUid === item.uid ? '1' : '0'}_${this.followingUid === 0 ? '0' : '1'}`
           )
 
           this.renderLoadMoreFooter(this.fansHasMore, this.fansLoadingMore, () => {
@@ -1432,7 +1565,7 @@ export struct NotificationsPage {
     } else {
       Refresh({ refreshing: $$this.pmRefreshing }) {
         List({ space: 10 }) {
-          ForEach(this.pmConversations, (item: PmConversationItem, index: number) => {
+          ForEach(this.pmConversations, (item: PmConversationItem) => {
             ListItem() {
               Row({ space: 10 }) {
                 NotifyAvatar({
@@ -1498,8 +1631,8 @@ export struct NotificationsPage {
                 this.openPmChat(item);
               })
             }
-          }, (item: PmConversationItem, index: number) =>
-            `${this.isDark ? 'd' : 'l'}_pmc_${item.uid}_${item.newCount}_${item.lastTime}_${index}`
+          }, (item: PmConversationItem) =>
+            `${this.isDark ? 'd' : 'l'}_pmc_${item.uid}_${item.newCount}_${item.lastTime}`
           )
 
           this.renderLoadMoreFooter(this.pmHasMore, this.pmLoadingMore, () => {
@@ -1566,7 +1699,7 @@ export struct NotificationsPage {
           .width('100%')
           .padding({ bottom: 10 })
 
-          Tabs({ barPosition: BarPosition.Start, index: 0, controller: this.tabsController }) {
+          Tabs({ barPosition: BarPosition.Start, index: this.activeTab, controller: this.tabsController }) {
             TabContent() {
               Column() {
                 this.renderNoticesTab()
@@ -1621,63 +1754,68 @@ export struct NotificationsPage {
 
         if (this.detailNotice !== null) {
           Column() {
-            Column({ space: 12 }) {
-              Text('系统与版务通知')
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(getTheme(this.isDark).textPrimary)
-
-              if (this.detailNotice.dateline.length > 0) {
-                Text(formatTime(this.detailNotice.dateline))
-                  .fontSize(11)
-                  .fontColor(getTheme(this.isDark).textMuted)
-              }
-
+            Column() {
               Scroll() {
-                Text(
-                  this.detailNotice.fullContent.length > 0
-                    ? this.detailNotice.fullContent
-                    : this.detailNotice.summary
-                )
-                  .fontSize(14)
-                  .lineHeight(22)
-                  .fontColor(getTheme(this.isDark).textPrimary)
-                  .copyOption(CopyOptions.LocalDevice)
-                  .width('100%')
-              }
-              .width('100%')
-              .constraintSize({ maxHeight: 280 })
+                Column({ space: 12 }) {
+                  Text('系统与版务通知')
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(getTheme(this.isDark).textPrimary)
 
-              Row({ space: 10 }) {
-                if (this.detailNotice.tid > 0) {
-                  Button('前往相关帖子')
-                    .fontSize(13)
-                    .height(36)
-                    .layoutWeight(1)
-                    .backgroundColor(getTheme(this.isDark).accentBg)
-                    .fontColor(getTheme(this.isDark).accent)
-                    .onClick(() => {
-                      const target = this.detailNotice;
-                      this.detailNotice = null;
-                      if (target !== null) {
-                        this.openThread(target.tid, target.title, target.pid);
-                      }
-                    })
+                  if (this.detailNotice.dateline.length > 0) {
+                    Text(formatTime(this.detailNotice.dateline))
+                      .fontSize(11)
+                      .fontColor(getTheme(this.isDark).textMuted)
+                  }
+
+                  Text(
+                    this.detailNotice.fullContent.length > 0
+                      ? this.detailNotice.fullContent
+                      : this.detailNotice.summary
+                  )
+                    .fontSize(14)
+                    .lineHeight(22)
+                    .fontColor(getTheme(this.isDark).textPrimary)
+                    .copyOption(CopyOptions.LocalDevice)
+                    .width('100%')
+
+                  Row({ space: 10 }) {
+                    if (this.detailNotice.tid > 0) {
+                      Button('前往相关帖子')
+                        .fontSize(13)
+                        .height(36)
+                        .layoutWeight(1)
+                        .backgroundColor(getTheme(this.isDark).accentBg)
+                        .fontColor(getTheme(this.isDark).accent)
+                        .onClick(() => {
+                          const target = this.detailNotice;
+                          this.detailNotice = null;
+                          if (target !== null) {
+                            this.openThread(target.tid, target.title, target.pid);
+                          }
+                        })
+                    }
+                    Button('关闭')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).accentSolid)
+                      .fontColor(Color.White)
+                      .onClick(() => {
+                        this.detailNotice = null;
+                      })
+                  }
+                  .width('100%')
                 }
-                Button('关闭')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).accentSolid)
-                  .fontColor(Color.White)
-                  .onClick(() => {
-                    this.detailNotice = null;
-                  })
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
               }
               .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('86%')
-            .constraintSize({ maxWidth: 420 })
+            .constraintSize({ maxWidth: 420, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
@@ -1696,44 +1834,53 @@ export struct NotificationsPage {
 
         if (this.deletePmTarget !== null) {
           Column() {
-            Column({ space: 12 }) {
-              Text('删除私信会话')
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(getTheme(this.isDark).textPrimary)
-              Text(`确认删除与「${this.deletePmTarget.name}」的私信会话记录吗？`)
-                .fontSize(13)
-                .fontColor(getTheme(this.isDark).textSecondary)
-                .lineHeight(20)
+            Column() {
+              Scroll() {
+                Column({ space: 12 }) {
+                  Text('删除私信会话')
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(getTheme(this.isDark).textPrimary)
+                  Text(`确认删除与「${this.deletePmTarget.name}」的私信会话记录吗？`)
+                    .fontSize(13)
+                    .fontColor(getTheme(this.isDark).textSecondary)
+                    .lineHeight(20)
 
-              Row({ space: 10 }) {
-                Button('取消')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                  .fontColor(getTheme(this.isDark).textSecondary)
-                  .enabled(!this.deletingPm)
-                  .onClick(() => {
-                    if (!this.deletingPm) {
-                      this.deletePmTarget = null;
-                    }
-                  })
-                Button(this.deletingPm ? '删除中...' : '确认删除')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).dangerBg)
-                  .fontColor(getTheme(this.isDark).dangerText)
-                  .enabled(!this.deletingPm)
-                  .onClick(() => {
-                    this.confirmDeletePmConversation();
-                  })
+                  Row({ space: 10 }) {
+                    Button('取消')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                      .enabled(!this.deletingPm)
+                      .onClick(() => {
+                        if (!this.deletingPm) {
+                          this.deletePmTarget = null;
+                        }
+                      })
+                    Button(this.deletingPm ? '删除中...' : '确认删除')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).dangerBg)
+                      .fontColor(getTheme(this.isDark).dangerText)
+                      .enabled(!this.deletingPm)
+                      .onClick(() => {
+                        this.confirmDeletePmConversation();
+                      })
+                  }
+                  .width('100%')
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
               }
               .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('84%')
-            .constraintSize({ maxWidth: 400 })
+            .constraintSize({ maxWidth: 400, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
@@ -1760,12 +1907,21 @@ export struct NotificationsPage {
       if (!this.bootstrapped || !CookieStore.getInstance().hasCookie()) {
         return;
       }
+      let countsRefreshed = false;
       const pmDirty = AppStorage.get<boolean>(KEY_PM_LIST_DIRTY);
       if (pmDirty === true) {
         AppStorage.setOrCreate(KEY_PM_LIST_DIRTY, false);
         if (this.activeTab === 4 || this.pmLoaded) {
           this.loadPmConversations(false, true);
         } else {
+          this.loadCounts();
+        }
+        countsRefreshed = true;
+      }
+      const noticeCountDirty = AppStorage.get<boolean>(KEY_NOTICE_COUNT_DIRTY);
+      if (noticeCountDirty === true) {
+        AppStorage.setOrCreate(KEY_NOTICE_COUNT_DIRTY, false);
+        if (!countsRefreshed) {
           this.loadCounts();
         }
       }

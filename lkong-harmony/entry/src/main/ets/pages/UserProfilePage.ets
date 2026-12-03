@@ -1,5 +1,6 @@
 import {
   ApiError,
+  BookListSummary,
   ErrorKind,
   FavoriteGroup,
   PostItem,
@@ -18,10 +19,17 @@ import { PaginationBar } from '../components/PaginationBar';
 import { StateView } from '../components/StateView';
 import { ThreadRow } from '../components/ThreadRow';
 import { formatUserPostTypeLabel, UserPostCard } from '../components/UserPostCard';
-import { KEY_BLOCKLIST_SEQ, KEY_USER_FOLLOW_SEQ } from '../utils/AppConfig';
+import {
+  KEY_ASSETS_DIRTY,
+  KEY_BLOCKLIST_SEQ,
+  KEY_FAVORITES_DIRTY,
+  KEY_SESSION_EPOCH,
+  KEY_USER_FOLLOW_SEQ
+} from '../utils/AppConfig';
 import {
   AppNavigator,
   BookDetailRouteParams,
+  BookListDetailRouteParams,
   FavoriteDetailRouteParams,
   ForumRouteParams,
   MessageChatRouteParams,
@@ -87,6 +95,13 @@ export struct UserProfilePage {
   @State favLoading: boolean = false;
   @State favError: string = '';
 
+  @State bookLists: BookListSummary[] = [];
+  @State bookListsPage: number = 1;
+  @State hasMoreBookLists: boolean = false;
+  @State bookListsLoaded: boolean = false;
+  @State bookListsLoading: boolean = false;
+  @State bookListsError: string = '';
+
   @State showReportModal: boolean = false;
   @State reportReason: string = '';
   @State reportSubmitting: boolean = false;
@@ -98,16 +113,76 @@ export struct UserProfilePage {
 
   @StorageProp(KEY_IS_DARK) isDark: boolean = false;
   @StorageProp(KEY_BLOCKLIST_SEQ) blocklistSeq: number = 0;
+  @StorageProp(KEY_SESSION_EPOCH) @Watch('onSessionEpochChange') sessionEpoch: number = 0;
+  @StorageProp(KEY_USER_FOLLOW_SEQ) @Watch('onUserFollowSeqChange') userFollowSeq: number = 0;
+  @StorageProp(KEY_FAVORITES_DIRTY) @Watch('onFavoritesDirtyChange') favoritesDirty: boolean = false;
+  @StorageProp(KEY_ASSETS_DIRTY) @Watch('onAssetsDirtyChange') assetsDirty: boolean = false;
 
   private tabsController: TabsController = new TabsController();
   private outerScroller: Scroller = new Scroller();
+  private threadsScroller: Scroller = new Scroller();
+  private postsScroller: Scroller = new Scroller();
+  private digestsScroller: Scroller = new Scroller();
+  private favScroller: Scroller = new Scroller();
+  private bookListsScroller: Scroller = new Scroller();
   private readyHandled: boolean = false;
   private bootstrapped: boolean = false;
   private disappeared: boolean = false;
   private profileSeq: number = 0;
+  private threadsSeq: number = 0;
+  private postsSeq: number = 0;
+  private digestsSeq: number = 0;
+  private favSeq: number = 0;
+  private bookListsSeq: number = 0;
+  private selfFollowBump: boolean = false;
+  private followStateDirty: boolean = false;
 
   aboutToDisappear(): void {
     this.disappeared = true;
+  }
+
+  onSessionEpochChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    this.syncMyUid().then(() => {
+      if (!this.disappeared) {
+        this.loadProfile(false);
+      }
+    });
+  }
+
+  onUserFollowSeqChange(): void {
+    if (!this.bootstrapped || this.disappeared) {
+      return;
+    }
+    if (this.selfFollowBump) {
+      this.selfFollowBump = false;
+      return;
+    }
+    this.followStateDirty = true;
+  }
+
+  onFavoritesDirtyChange(): void {
+    if (!this.bootstrapped || this.disappeared || !this.favoritesDirty || !this.isSelf()) {
+      return;
+    }
+    if (this.activeSubTab === 3) {
+      AppStorage.setOrCreate(KEY_FAVORITES_DIRTY, false);
+      this.loadFavoriteGroups();
+    } else {
+      this.favLoaded = false;
+    }
+  }
+
+  onAssetsDirtyChange(): void {
+    if (!this.bootstrapped || this.disappeared || !this.assetsDirty || !this.isSelf()) {
+      return;
+    }
+    if (this.profile !== null) {
+      const shouldContinue = (): boolean => !this.disappeared;
+      this.fillSelfMoneyIfMissing(shouldContinue, true);
+    }
   }
 
   private async bootstrap(): Promise<void> {
@@ -149,26 +224,41 @@ export struct UserProfilePage {
   private async loadProfile(fromPull: boolean): Promise<void> {
     const seq = this.profileSeq + 1;
     this.profileSeq = seq;
+    this.threadsSeq = this.threadsSeq + 1;
+    this.postsSeq = this.postsSeq + 1;
+    this.digestsSeq = this.digestsSeq + 1;
+    this.favSeq = this.favSeq + 1;
+    this.bookListsSeq = this.bookListsSeq + 1;
     if (!fromPull) {
       this.loading = true;
     }
     this.errorMessage = '';
     this.needLogin = false;
+    this.threadsLoading = false;
     this.threadsError = '';
     this.avatarFailed = false;
     this.postsLoaded = false;
+    this.postsLoading = false;
     this.posts = [];
     this.postsPage = 1;
     this.hasMorePosts = false;
     this.postsError = '';
     this.digestsLoaded = false;
+    this.digestsLoading = false;
     this.digests = [];
     this.digestsPage = 1;
     this.hasMoreDigests = false;
     this.digestsError = '';
     this.favLoaded = false;
+    this.favLoading = false;
     this.favGroups = [];
     this.favError = '';
+    this.bookListsLoaded = false;
+    this.bookListsLoading = false;
+    this.bookLists = [];
+    this.bookListsPage = 1;
+    this.hasMoreBookLists = false;
+    this.bookListsError = '';
 
     const shouldContinue = (): boolean => !this.disappeared && this.profileSeq === seq;
     try {
@@ -179,7 +269,7 @@ export struct UserProfilePage {
       this.profile = data.profile;
       this.resolvedUid = data.profile.uid;
       if (this.isSelf() && !data.profile.hasMoney) {
-        this.fillSelfMoneyIfMissing(shouldContinue);
+        this.fillSelfMoneyIfMissing(shouldContinue, false);
       }
       this.threads = data.threads;
       this.page = 1;
@@ -190,6 +280,8 @@ export struct UserProfilePage {
         this.loadPostsPage(1, true);
       } else if (this.activeSubTab === 3) {
         this.loadFavoriteGroups();
+      } else if (this.activeSubTab === 4) {
+        this.loadBookListsPage(1);
       }
       // 重新挂载 Tabs 后恢复选中索引
       const targetTab = this.activeSubTab;
@@ -230,29 +322,43 @@ export struct UserProfilePage {
       return false;
     }
     if (totalCount > 0) {
-      return currentPage * ITEMS_PER_PAGE < totalCount || loadedCount >= ITEMS_PER_PAGE;
+      return currentPage * ITEMS_PER_PAGE < totalCount && loadedCount >= ITEMS_PER_PAGE;
     }
     return loadedCount >= ITEMS_PER_PAGE;
   }
 
   private async loadThreadsPage(targetPage: number): Promise<void> {
-    if (this.resolvedUid <= 0 || this.threadsLoading) {
+    if (this.resolvedUid <= 0) {
       return;
     }
     const safePage = targetPage < 1 ? 1 : targetPage;
+    const seq = this.threadsSeq + 1;
+    this.threadsSeq = seq;
     this.threadsLoading = true;
     this.threadsError = '';
     try {
-      const list = await LkongApi.getInstance().getUserThreads(this.resolvedUid, safePage);
-      if (this.disappeared) {
+      const list = await LkongApi.getInstance().getUserThreads(
+        this.resolvedUid,
+        safePage,
+        () => !this.disappeared && this.threadsSeq === seq
+      );
+      if (this.disappeared || this.threadsSeq !== seq) {
         return;
       }
       this.page = safePage;
       this.threads = list;
       const totalCount = this.profile !== null ? this.profile.threads : 0;
       this.hasMoreThreads = this.computeHasMore(list.length, safePage, totalCount);
+      try {
+        this.threadsScroller.scrollToIndex(0, false);
+      } catch (e) {
+        // 忽略。
+      }
     } catch (error) {
-      if (this.disappeared) {
+      if (this.disappeared || this.threadsSeq !== seq) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.CANCELLED) {
         return;
       }
       if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
@@ -264,28 +370,31 @@ export struct UserProfilePage {
         this.threadsError = '主题列表加载失败，请稍后重试。';
       }
     } finally {
-      if (!this.disappeared) {
+      if (!this.disappeared && this.threadsSeq === seq) {
         this.threadsLoading = false;
       }
     }
   }
 
   private async loadPostsPage(targetPage: number, isDigest: boolean): Promise<void> {
-    const busy = isDigest ? this.digestsLoading : this.postsLoading;
-    if (this.resolvedUid <= 0 || busy) {
+    if (this.resolvedUid <= 0) {
       return;
     }
     const safePage = targetPage < 1 ? 1 : targetPage;
+    const seq = isDigest ? (this.digestsSeq + 1) : (this.postsSeq + 1);
     if (isDigest) {
+      this.digestsSeq = seq;
       this.digestsLoading = true;
       this.digestsError = '';
     } else {
+      this.postsSeq = seq;
       this.postsLoading = true;
       this.postsError = '';
     }
+    const shouldContinue = (): boolean => !this.disappeared && (isDigest ? this.digestsSeq === seq : this.postsSeq === seq);
     try {
-      const list = await LkongApi.getInstance().getUserPosts(this.resolvedUid, safePage, isDigest);
-      if (this.disappeared) {
+      const list = await LkongApi.getInstance().getUserPosts(this.resolvedUid, safePage, isDigest, shouldContinue);
+      if (!shouldContinue()) {
         return;
       }
       if (isDigest) {
@@ -294,15 +403,28 @@ export struct UserProfilePage {
         this.digestsLoaded = true;
         const totalDigests = this.profile !== null ? this.profile.digests : 0;
         this.hasMoreDigests = this.computeHasMore(list.length, safePage, totalDigests);
+        try {
+          this.digestsScroller.scrollToIndex(0, false);
+        } catch (e) {
+          // 忽略。
+        }
       } else {
         this.postsPage = safePage;
         this.posts = list;
         this.postsLoaded = true;
         const totalPosts = this.profile !== null ? this.profile.posts : 0;
         this.hasMorePosts = this.computeHasMore(list.length, safePage, totalPosts);
+        try {
+          this.postsScroller.scrollToIndex(0, false);
+        } catch (e) {
+          // 忽略。
+        }
       }
     } catch (error) {
-      if (this.disappeared) {
+      if (!shouldContinue()) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.CANCELLED) {
         return;
       }
       if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
@@ -319,7 +441,7 @@ export struct UserProfilePage {
         }
       }
     } finally {
-      if (!this.disappeared) {
+      if (!this.disappeared && (isDigest ? this.digestsSeq === seq : this.postsSeq === seq)) {
         if (isDigest) {
           this.digestsLoading = false;
         } else {
@@ -330,20 +452,33 @@ export struct UserProfilePage {
   }
 
   private async loadFavoriteGroups(): Promise<void> {
-    if (this.resolvedUid <= 0 || this.favLoading) {
+    if (this.resolvedUid <= 0) {
       return;
     }
+    const seq = this.favSeq + 1;
+    this.favSeq = seq;
     this.favLoading = true;
     this.favError = '';
     try {
-      const groups = await LkongApi.getInstance().getUserFavoriteGroups(this.resolvedUid);
-      if (this.disappeared) {
+      const groups = await LkongApi.getInstance().getUserFavoriteGroups(
+        this.resolvedUid,
+        () => !this.disappeared && this.favSeq === seq
+      );
+      if (this.disappeared || this.favSeq !== seq) {
         return;
       }
       this.favGroups = groups;
       this.favLoaded = true;
+      try {
+        this.favScroller.scrollToIndex(0, false);
+      } catch (e) {
+        // 忽略。
+      }
     } catch (error) {
-      if (this.disappeared) {
+      if (this.disappeared || this.favSeq !== seq) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.CANCELLED) {
         return;
       }
       if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
@@ -355,14 +490,63 @@ export struct UserProfilePage {
         this.favError = '收藏夹加载失败，请稍后重试。';
       }
     } finally {
-      if (!this.disappeared) {
+      if (!this.disappeared && this.favSeq === seq) {
         this.favLoading = false;
       }
     }
   }
 
+  private async loadBookListsPage(targetPage: number): Promise<void> {
+    if (this.resolvedUid <= 0) {
+      return;
+    }
+    const safePage = targetPage < 1 ? 1 : targetPage;
+    const seq = this.bookListsSeq + 1;
+    this.bookListsSeq = seq;
+    this.bookListsLoading = true;
+    this.bookListsError = '';
+    try {
+      const res = await LkongApi.getInstance().getUserBookLists(
+        this.resolvedUid,
+        safePage,
+        () => !this.disappeared && this.bookListsSeq === seq
+      );
+      if (this.disappeared || this.bookListsSeq !== seq) {
+        return;
+      }
+      this.bookListsPage = safePage;
+      this.bookLists = res.items;
+      this.hasMoreBookLists = res.hasMore;
+      this.bookListsLoaded = true;
+      try {
+        this.bookListsScroller.scrollToIndex(0, false);
+      } catch (e) {
+        // 忽略。
+      }
+    } catch (error) {
+      if (this.disappeared || this.bookListsSeq !== seq) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.CANCELLED) {
+        return;
+      }
+      if (error instanceof ApiError && error.kind === ErrorKind.AUTH) {
+        this.needLogin = true;
+        this.errorMessage = error.message;
+      } else if (error instanceof ApiError) {
+        this.bookListsError = error.message;
+      } else {
+        this.bookListsError = '书单加载失败，请稍后重试。';
+      }
+    } finally {
+      if (!this.disappeared && this.bookListsSeq === seq) {
+        this.bookListsLoading = false;
+      }
+    }
+  }
+
   private applySubTabChange(index: number): void {
-    if (index < 0 || index > 3) {
+    if (index < 0 || index > 4) {
       return;
     }
     this.activeSubTab = index;
@@ -375,6 +559,8 @@ export struct UserProfilePage {
       this.loadPostsPage(1, true);
     } else if (index === 3 && !this.favLoaded && !this.favLoading) {
       this.loadFavoriteGroups();
+    } else if (index === 4 && !this.bookListsLoaded && !this.bookListsLoading) {
+      this.loadBookListsPage(1);
     }
   }
 
@@ -422,7 +608,18 @@ export struct UserProfilePage {
 
   private safeLevelColor(): string {
     if (this.profile !== null && /^#[0-9a-fA-F]{6}$/.test(this.profile.levelColor)) {
-      return this.profile.levelColor;
+      const hex = this.profile.levelColor;
+      const r = parseInt(hex.slice(1, 3), 16);
+      const g = parseInt(hex.slice(3, 5), 16);
+      const b = parseInt(hex.slice(5, 7), 16);
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (this.isDark && lum < 110) {
+        return getTheme(true).accent;
+      }
+      if (!this.isDark && lum > 215) {
+        return getTheme(false).accent;
+      }
+      return hex;
     }
     return getTheme(this.isDark).accent;
   }
@@ -472,6 +669,14 @@ export struct UserProfilePage {
     AppNavigator.getInstance().push(Routes.BOOK_DETAIL, params);
   }
 
+  private openBookListDetail(list: BookListSummary): void {
+    if (list.listId.length === 0) {
+      return;
+    }
+    const params: BookListDetailRouteParams = { listId: list.listId, title: list.title };
+    AppNavigator.getInstance().push(Routes.BOOK_LIST_DETAIL, params);
+  }
+
   private openOtherUserProfile(uid: number, name: string): void {
     if (uid <= 0 || uid === this.resolvedUid) {
       return;
@@ -487,6 +692,7 @@ export struct UserProfilePage {
       floor: label,
       authorName: this.displayName(),
       authorId: this.resolvedUid,
+      authorAvatarUrl: this.profile !== null ? this.profile.avatarUrl : '',
       postTime: item.dateline,
       contentHtml: item.contentHtml,
       isAuthor: true,
@@ -583,7 +789,7 @@ export struct UserProfilePage {
     };
   }
 
-  private async fillSelfMoneyIfMissing(shouldContinue: () => boolean): Promise<void> {
+  private async fillSelfMoneyIfMissing(shouldContinue: () => boolean, clearDirty: boolean): Promise<void> {
     try {
       const info = await LkongApi.getInstance().getMyAccountBindInfo();
       if (!shouldContinue() || this.profile === null) {
@@ -597,6 +803,9 @@ export struct UserProfilePage {
           true,
           info.money
         );
+      }
+      if (clearDirty) {
+        AppStorage.setOrCreate(KEY_ASSETS_DIRTY, false);
       }
     } catch (error) {
       // 本人兜底拉取失败时保留现有展示，不弹出报错打扰浏览。
@@ -631,6 +840,7 @@ export struct UserProfilePage {
           current.hasMoney,
           current.money
         );
+        this.selfFollowBump = true;
         const prevSeq = AppStorage.get<number>(KEY_USER_FOLLOW_SEQ);
         AppStorage.setOrCreate(KEY_USER_FOLLOW_SEQ, (prevSeq === undefined ? 0 : prevSeq) + 1);
         showToast(this.getUIContext(), nextFollow ? `已关注 ${this.displayName()}` : `已取消关注 ${this.displayName()}`);
@@ -738,17 +948,58 @@ export struct UserProfilePage {
     }
   }
 
+  private statValueText(kind: string): string {
+    if (this.profile === null) {
+      return '0';
+    }
+    if (kind === 'threads') {
+      return `${this.profile.threads}`;
+    }
+    if (kind === 'posts') {
+      return `${this.profile.posts}`;
+    }
+    if (kind === 'digests') {
+      return `${this.profile.digests}`;
+    }
+    if (kind === 'followings') {
+      return `${this.profile.followings}`;
+    }
+    if (kind === 'followers') {
+      return `${this.profile.followers}`;
+    }
+    if (this.profile.hasMoney) {
+      return `${this.profile.money} / ${formatGems(this.profile.gems)}`;
+    }
+    return formatGems(this.profile.gems);
+  }
+
+  private subTabLabelText(index: number): string {
+    if (index === 0) {
+      return this.profile !== null ? `主题 ${this.profile.threads}` : '主题';
+    }
+    if (index === 1) {
+      return this.profile !== null ? `帖子 ${this.profile.posts}` : '帖子';
+    }
+    if (index === 2) {
+      return this.profile !== null ? `精华 ${this.profile.digests}` : '精华';
+    }
+    if (index === 3) {
+      return '收藏夹';
+    }
+    return '书单';
+  }
+
   @Builder
-  private renderStatCell(label: string, value: string, onTap?: () => void) {
+  private renderStatCell(label: string, kind: string, clickable: boolean, onTap?: () => void) {
     Column({ space: 2 }) {
-      Text(value)
+      Text(this.statValueText(kind))
         .fontSize(15)
         .fontWeight(FontWeight.Bold)
         .fontColor(getTheme(this.isDark).textPrimary)
         .maxLines(1)
       Text(label)
         .fontSize(11)
-        .fontColor(onTap !== undefined ? getTheme(this.isDark).accent : getTheme(this.isDark).textMuted)
+        .fontColor(clickable ? getTheme(this.isDark).accent : getTheme(this.isDark).textMuted)
     }
     .layoutWeight(1)
     .padding({ top: 6, bottom: 6 })
@@ -761,25 +1012,29 @@ export struct UserProfilePage {
   }
 
   @Builder
-  private renderSubTabBtn(index: number, label: string) {
-    Button(label)
-      .fontSize(12)
-      .height(34)
-      .layoutWeight(1)
-      .padding({ left: 4, right: 4 })
-      .backgroundColor(
-        this.activeSubTab === index
-          ? getTheme(this.isDark).accentSolid
-          : getTheme(this.isDark).cardBg
-      )
-      .fontColor(
-        this.activeSubTab === index
-          ? Color.White
-          : getTheme(this.isDark).textPrimary
-      )
-      .onClick(() => {
-        this.switchSubTab(index, false);
-      })
+  private renderSubTabBtn(index: number) {
+    Button() {
+      Text(this.subTabLabelText(index))
+        .fontSize(11)
+        .fontColor(
+          this.activeSubTab === index
+            ? Color.White
+            : getTheme(this.isDark).textPrimary
+        )
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .height(34)
+    .layoutWeight(1)
+    .padding({ left: 4, right: 4 })
+    .backgroundColor(
+      this.activeSubTab === index
+        ? getTheme(this.isDark).accentSolid
+        : getTheme(this.isDark).cardBg
+    )
+    .onClick(() => {
+      this.switchSubTab(index, false);
+    })
   }
 
   @Builder
@@ -819,8 +1074,8 @@ export struct UserProfilePage {
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
         } else {
-          List({ space: 10 }) {
-            ForEach(this.threads, (thread: ThreadSummary, index: number) => {
+          List({ space: 10, scroller: this.threadsScroller }) {
+            ForEach(this.threads, (thread: ThreadSummary) => {
               ListItem() {
                 ThreadRow({
                   title: thread.title,
@@ -844,8 +1099,8 @@ export struct UserProfilePage {
                   }
                 })
               }
-            }, (thread: ThreadSummary, index: number) =>
-              `${this.isDark ? 'd' : 'l'}_ut_${this.page}_${thread.tid}_${index}`
+            }, (thread: ThreadSummary) =>
+              `${this.isDark ? 'd' : 'l'}_ut_${this.page}_${thread.tid}_${thread.replyCount}_${thread.highlight}`
             )
           }
           .width('100%')
@@ -938,8 +1193,8 @@ export struct UserProfilePage {
           .width('100%')
           .padding({ left: 16, right: 16, bottom: 6 })
 
-          List({ space: 10 }) {
-            ForEach(isDigest ? this.digests : this.posts, (item: UserPostItem, index: number) => {
+          List({ space: 10, scroller: isDigest ? this.digestsScroller : this.postsScroller }) {
+            ForEach(isDigest ? this.digests : this.posts, (item: UserPostItem) => {
               ListItem() {
                 UserPostCard({
                   item: item,
@@ -950,6 +1205,9 @@ export struct UserProfilePage {
                   },
                   onOpenBook: (bid: number, title: string) => {
                     this.openBookDetail(bid, title);
+                  },
+                  onOpenForum: (fid: number, name: string) => {
+                    this.openForum(fid, name);
                   },
                   onOpenImage: (target: UserPostItem, url: string) => {
                     this.openUserPostImageViewer(target, url);
@@ -962,8 +1220,8 @@ export struct UserProfilePage {
                   }
                 })
               }
-            }, (item: UserPostItem, index: number) =>
-              `${this.isDark ? 'd' : 'l'}_${isDigest ? 'dg' : 'ps'}_${isDigest ? this.digestsPage : this.postsPage}_${item.pid}_${item.tid}_${index}`
+            }, (item: UserPostItem) =>
+              `${this.isDark ? 'd' : 'l'}_${isDigest ? 'dg' : 'ps'}_${isDigest ? this.digestsPage : this.postsPage}_${item.pid}_${item.tid}_${isDigest ? (this.digestsExpandAll ? '1' : '0') : (this.postsExpandAll ? '1' : '0')}`
             )
           }
           .width('100%')
@@ -1032,7 +1290,7 @@ export struct UserProfilePage {
       .layoutWeight(1)
       .justifyContent(FlexAlign.Center)
     } else {
-      List({ space: 10 }) {
+      List({ space: 10, scroller: this.favScroller }) {
         ForEach(this.favGroups, (group: FavoriteGroup) => {
           ListItem() {
             Column({ space: 6 }) {
@@ -1090,6 +1348,158 @@ export struct UserProfilePage {
         scrollForward: NestedScrollMode.PARENT_FIRST,
         scrollBackward: NestedScrollMode.SELF_FIRST
       })
+    }
+  }
+
+  @Builder
+  private renderBookListsTab() {
+    if (this.bookListsLoading) {
+      Column({ space: 8 }) {
+        LoadingProgress().width(32).height(32).color(getTheme(this.isDark).accent)
+        Text('正在加载书单...').fontSize(13).fontColor(getTheme(this.isDark).textSecondary)
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .justifyContent(FlexAlign.Center)
+    } else if (this.bookListsError.length > 0) {
+      Column() {
+        StateView({
+          title: '书单加载失败',
+          message: this.bookListsError,
+          actionText: '重试',
+          onAction: () => {
+            this.loadBookListsPage(this.bookListsPage);
+          }
+        })
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .justifyContent(FlexAlign.Center)
+    } else {
+      Column() {
+        if (this.bookLists.length === 0) {
+          Column() {
+            StateView({
+              title: '暂无书单',
+              message: this.bookListsPage > 1
+                ? '当前页没有更多书单，可返回上一页。'
+                : (this.isSelf() ? '你还没有创建公开书单。' : '该用户还没有创建公开书单。')
+            })
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .justifyContent(FlexAlign.Center)
+        } else {
+          List({ space: 10, scroller: this.bookListsScroller }) {
+            ForEach(this.bookLists, (bl: BookListSummary) => {
+              ListItem() {
+                Row({ space: 12 }) {
+                  if (bl.coverUrl.length > 0) {
+                    Image(bl.coverUrl)
+                      .width(46)
+                      .height(62)
+                      .borderRadius(6)
+                      .objectFit(ImageFit.Cover)
+                  } else {
+                    Column() {
+                      Text(safeAvatarInitial(bl.title))
+                        .fontSize(17)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(getTheme(this.isDark).accent)
+                    }
+                    .width(46)
+                    .height(62)
+                    .borderRadius(6)
+                    .backgroundColor(getTheme(this.isDark).accentBg)
+                    .justifyContent(FlexAlign.Center)
+                  }
+
+                  Column({ space: 5 }) {
+                    Row({ space: 6 }) {
+                      Text(bl.title)
+                        .fontSize(15)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(getTheme(this.isDark).textPrimary)
+                        .layoutWeight(1)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      if (bl.category.length > 0) {
+                        Text(bl.category)
+                          .fontSize(10)
+                          .fontColor(getTheme(this.isDark).accent)
+                          .backgroundColor(getTheme(this.isDark).accentBg)
+                          .borderRadius(4)
+                          .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                      }
+                    }
+                    .width('100%')
+
+                    if (bl.description.length > 0) {
+                      Text(bl.description)
+                        .fontSize(12)
+                        .fontColor(getTheme(this.isDark).textSecondary)
+                        .maxLines(2)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+
+                    Row({ space: 8 }) {
+                      Text(`${bl.bookCount} 本`)
+                        .fontSize(11)
+                        .fontColor(getTheme(this.isDark).textMuted)
+                      Text(`收藏 ${bl.favoritedCount}`)
+                        .fontSize(11)
+                        .fontColor(getTheme(this.isDark).textMuted)
+                      if (bl.lastActiveAt.length > 0) {
+                        Blank()
+                        Text(formatTime(bl.lastActiveAt))
+                          .fontSize(11)
+                          .fontColor(getTheme(this.isDark).textMuted)
+                      }
+                    }
+                    .width('100%')
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+                }
+                .width('100%')
+                .padding(14)
+                .backgroundColor(getTheme(this.isDark).cardBg)
+                .borderRadius(12)
+                .alignItems(VerticalAlign.Top)
+                .onClick(() => {
+                  this.openBookListDetail(bl);
+                })
+              }
+            }, (bl: BookListSummary) =>
+              `${this.isDark ? 'd' : 'l'}_ubl_${this.bookListsPage}_${bl.listId}_${bl.coverUrl}_${bl.favoritedCount}`
+            )
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .padding({ left: 16, right: 16, bottom: 4 })
+          .scrollBar(BarState.Auto)
+          .nestedScroll({
+            scrollForward: NestedScrollMode.PARENT_FIRST,
+            scrollBackward: NestedScrollMode.SELF_FIRST
+          })
+        }
+
+        if (this.bookLists.length > 0 || this.bookListsPage > 1) {
+          PaginationBar({
+            page: this.bookListsPage,
+            hasMore: this.hasMoreBookLists,
+            loading: this.bookListsLoading,
+            onPrev: () => {
+              this.loadBookListsPage(this.bookListsPage - 1);
+            },
+            onNext: () => {
+              this.loadBookListsPage(this.bookListsPage + 1);
+            }
+          })
+        }
+      }
+      .width('100%')
+      .layoutWeight(1)
     }
   }
 
@@ -1215,7 +1625,7 @@ export struct UserProfilePage {
                           .width('100%')
 
                           Text(
-                            `UID ${this.profile.uid}${this.profile.points > 0 ? ` · 积分 ${this.profile.points}` : ''}${this.profile.dateline.length > 0 ? ` · 注册于 ${formatTime(this.profile.dateline)}` : ''}`
+                            `UID ${this.profile.uid}${this.profile.gender === 1 ? ' · 男' : (this.profile.gender === 2 ? ' · 女' : '')}${this.profile.points > 0 ? ` · 积分 ${this.profile.points}` : ''}${this.profile.dateline.length > 0 ? ` · 注册于 ${formatTime(this.profile.dateline)}` : ''}`
                           )
                             .fontSize(12)
                             .fontColor(getTheme(this.isDark).textSecondary)
@@ -1241,32 +1651,29 @@ export struct UserProfilePage {
                       Divider().color(getTheme(this.isDark).divider).strokeWidth(1)
 
                       Row() {
-                        this.renderStatCell('主题', `${this.profile.threads}`, () => {
+                        this.renderStatCell('主题', 'threads', true, () => {
                           this.switchSubTab(0, true);
                         })
-                        this.renderStatCell('回复', `${this.profile.posts}`, () => {
+                        this.renderStatCell('回复', 'posts', true, () => {
                           this.switchSubTab(1, true);
                         })
-                        this.renderStatCell('精华', `${this.profile.digests}`, () => {
+                        this.renderStatCell('精华', 'digests', true, () => {
                           this.switchSubTab(2, true);
                         })
                       }
                       .width('100%')
 
                       Row() {
-                        this.renderStatCell('关注 ›', `${this.profile.followings}`, () => {
+                        this.renderStatCell('关注 ›', 'followings', true, () => {
                           this.openRelationPage(0);
                         })
-                        this.renderStatCell('粉丝 ›', `${this.profile.followers}`, () => {
+                        this.renderStatCell('粉丝 ›', 'followers', true, () => {
                           this.openRelationPage(1);
                         })
                         if (this.profile.hasMoney) {
-                          this.renderStatCell(
-                            '龙币 / 龙晶',
-                            `${this.profile.money} / ${formatGems(this.profile.gems)}`
-                          )
+                          this.renderStatCell('龙币 / 龙晶', 'wealth', false)
                         } else {
-                          this.renderStatCell('龙晶', formatGems(this.profile.gems))
+                          this.renderStatCell('龙晶', 'wealth', false)
                         }
                       }
                       .width('100%')
@@ -1399,10 +1806,11 @@ export struct UserProfilePage {
 
                   Column({ space: 10 }) {
                     Row({ space: 6 }) {
-                      this.renderSubTabBtn(0, `主题 ${this.profile.threads}`)
-                      this.renderSubTabBtn(1, `帖子 ${this.profile.posts}`)
-                      this.renderSubTabBtn(2, `精华 ${this.profile.digests}`)
-                      this.renderSubTabBtn(3, '收藏夹')
+                      this.renderSubTabBtn(0)
+                      this.renderSubTabBtn(1)
+                      this.renderSubTabBtn(2)
+                      this.renderSubTabBtn(3)
+                      this.renderSubTabBtn(4)
                     }
                     .width('100%')
                     .padding({ left: 16, right: 16 })
@@ -1439,6 +1847,14 @@ export struct UserProfilePage {
                         .width('100%')
                         .height('100%')
                       }
+
+                      TabContent() {
+                        Column() {
+                          this.renderBookListsTab()
+                        }
+                        .width('100%')
+                        .height('100%')
+                      }
                     }
                     .barHeight(0)
                     .scrollable(true)
@@ -1470,87 +1886,96 @@ export struct UserProfilePage {
 
         if (this.showReportModal) {
           Column() {
-            Column({ space: 12 }) {
-              Text(`举报用户：${this.displayName()}`)
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(getTheme(this.isDark).textPrimary)
+            Column() {
+              Scroll() {
+                Column({ space: 12 }) {
+                  Text(`举报用户：${this.displayName()}`)
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(getTheme(this.isDark).textPrimary)
 
-              Row({ space: 6 }) {
-                ForEach(USER_REPORT_PRESETS.slice(0, 2), (preset: string) => {
-                  Button(preset)
-                    .fontSize(11)
-                    .height(28)
-                    .layoutWeight(1)
-                    .backgroundColor(
-                      this.reportReason === preset ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
-                    )
-                    .fontColor(this.reportReason === preset ? Color.White : getTheme(this.isDark).textPrimary)
-                    .onClick(() => {
-                      this.reportReason = preset;
-                    })
-                }, (preset: string) => `ur1_${preset}_${this.reportReason}`)
-              }
-              .width('100%')
+                  Row({ space: 6 }) {
+                    ForEach(USER_REPORT_PRESETS.slice(0, 2), (preset: string) => {
+                      Button(preset)
+                        .fontSize(11)
+                        .height(28)
+                        .layoutWeight(1)
+                        .backgroundColor(
+                          this.reportReason === preset ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
+                        )
+                        .fontColor(this.reportReason === preset ? Color.White : getTheme(this.isDark).textPrimary)
+                        .onClick(() => {
+                          this.reportReason = preset;
+                        })
+                    }, (preset: string) => `ur1_${preset}_${this.reportReason}`)
+                  }
+                  .width('100%')
 
-              Row({ space: 6 }) {
-                ForEach(USER_REPORT_PRESETS.slice(2, 4), (preset: string) => {
-                  Button(preset)
-                    .fontSize(11)
-                    .height(28)
-                    .layoutWeight(1)
-                    .backgroundColor(
-                      this.reportReason === preset ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
-                    )
-                    .fontColor(this.reportReason === preset ? Color.White : getTheme(this.isDark).textPrimary)
-                    .onClick(() => {
-                      this.reportReason = preset;
-                    })
-                }, (preset: string) => `ur2_${preset}_${this.reportReason}`)
-              }
-              .width('100%')
+                  Row({ space: 6 }) {
+                    ForEach(USER_REPORT_PRESETS.slice(2, 4), (preset: string) => {
+                      Button(preset)
+                        .fontSize(11)
+                        .height(28)
+                        .layoutWeight(1)
+                        .backgroundColor(
+                          this.reportReason === preset ? getTheme(this.isDark).accentSolid : getTheme(this.isDark).surfaceMuted
+                        )
+                        .fontColor(this.reportReason === preset ? Color.White : getTheme(this.isDark).textPrimary)
+                        .onClick(() => {
+                          this.reportReason = preset;
+                        })
+                    }, (preset: string) => `ur2_${preset}_${this.reportReason}`)
+                  }
+                  .width('100%')
 
-              TextInput({
-                placeholder: '填写举报原因（必填）',
-                text: this.reportReason
-              })
-                .height(40)
-                .fontSize(14)
-                .fontColor(getTheme(this.isDark).textPrimary)
-                .placeholderColor(getTheme(this.isDark).textMuted)
-                .backgroundColor(getTheme(this.isDark).inputBg)
-                .onChange((val: string) => {
-                  this.reportReason = val;
-                })
-
-              Row({ space: 10 }) {
-                Button('取消')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                  .fontColor(getTheme(this.isDark).textSecondary)
-                  .enabled(!this.reportSubmitting)
-                  .onClick(() => {
-                    if (!this.reportSubmitting) {
-                      this.showReportModal = false;
-                    }
+                  TextInput({
+                    placeholder: '填写举报原因（必填）',
+                    text: this.reportReason
                   })
-                Button(this.reportSubmitting ? '提交中...' : '提交举报')
-                  .fontSize(13)
-                  .height(36)
-                  .layoutWeight(1)
-                  .backgroundColor(getTheme(this.isDark).dangerBg)
-                  .fontColor(getTheme(this.isDark).dangerText)
-                  .enabled(!this.reportSubmitting)
-                  .onClick(() => {
-                    this.submitReportUser();
-                  })
+                    .height(40)
+                    .fontSize(14)
+                    .fontColor(getTheme(this.isDark).textPrimary)
+                    .placeholderColor(getTheme(this.isDark).textMuted)
+                    .backgroundColor(getTheme(this.isDark).inputBg)
+                    .onChange((val: string) => {
+                      this.reportReason = val;
+                    })
+
+                  Row({ space: 10 }) {
+                    Button('取消')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                      .fontColor(getTheme(this.isDark).textSecondary)
+                      .enabled(!this.reportSubmitting)
+                      .onClick(() => {
+                        if (!this.reportSubmitting) {
+                          this.showReportModal = false;
+                        }
+                      })
+                    Button(this.reportSubmitting ? '提交中...' : '提交举报')
+                      .fontSize(13)
+                      .height(36)
+                      .layoutWeight(1)
+                      .backgroundColor(getTheme(this.isDark).dangerBg)
+                      .fontColor(getTheme(this.isDark).dangerText)
+                      .enabled(!this.reportSubmitting)
+                      .onClick(() => {
+                        this.submitReportUser();
+                      })
+                  }
+                  .width('100%')
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
               }
               .width('100%')
+              .constraintSize({ maxHeight: '82%' })
+              .scrollBar(BarState.Auto)
             }
             .width('86%')
-            .constraintSize({ maxWidth: 420 })
+            .constraintSize({ maxWidth: 420, maxHeight: '86%' })
             .padding(16)
             .backgroundColor(getTheme(this.isDark).cardBg)
             .borderRadius(14)
@@ -1608,10 +2033,28 @@ export struct UserProfilePage {
       if (!this.bootstrapped) {
         return;
       }
-      this.syncMyUid();
-      if (this.needLogin && CookieStore.getInstance().hasCookie()) {
-        this.loadProfile(false);
-      }
+      this.syncMyUid().then(() => {
+        if (this.disappeared) {
+          return;
+        }
+        if (this.needLogin && CookieStore.getInstance().hasCookie()) {
+          this.followStateDirty = false;
+          this.loadProfile(false);
+          return;
+        }
+        if (this.followStateDirty) {
+          this.followStateDirty = false;
+          this.loadProfile(true);
+        } else if (this.isSelf()) {
+          if (this.assetsDirty && this.profile !== null) {
+            this.fillSelfMoneyIfMissing(() => !this.disappeared, true);
+          }
+          if (this.favoritesDirty && this.activeSubTab === 3) {
+            AppStorage.setOrCreate(KEY_FAVORITES_DIRTY, false);
+            this.loadFavoriteGroups();
+          }
+        }
+      });
     })
     .onBackPressed(() => {
       if (this.showImageViewer) {
