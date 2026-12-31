@@ -25,7 +25,6 @@ import { safeAvatarInitial } from '../utils/AvatarUtils';
 import { parsePmMessageBlocks } from '../utils/ContentUtils';
 import { pickImageUris, prepareAndUploadImage } from '../utils/ImageUploadUtils';
 import {
-  buildPostContentJson,
   formatEmotionToken,
   insertTextAt,
   removeTokenOrCharAt
@@ -552,7 +551,7 @@ export struct MessageChatPage {
       if (this.myUid <= 0) {
         this.myUid = await this.resolveMyUid();
       }
-      const created = await LkongApi.getInstance().sendPmText(this.targetUid, buildPostContentJson(trimmed, []));
+      const created = await LkongApi.getInstance().sendPmText(this.targetUid, trimmed);
       if (this.disappeared) {
         return;
       }

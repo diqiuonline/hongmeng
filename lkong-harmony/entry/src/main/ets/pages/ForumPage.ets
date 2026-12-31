@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import {
   ApiError,
   ErrorKind,
@@ -825,8 +826,8 @@ export struct ForumPage {
               Row({ space: 10 }) {
                 if (this.forumInfo.avatarUrl.length > 0 && !this.forumAvatarFailed) {
                   Image(this.forumInfo.avatarUrl)
-                    .width(40)
-                    .height(40)
+                    .width(42)
+                    .height(42)
                     .borderRadius(8)
                     .objectFit(ImageFit.Cover)
                     .onError(() => {
@@ -834,8 +835,8 @@ export struct ForumPage {
                     })
                 } else {
                   Text(safeAvatarInitial(this.forumName))
-                    .width(40)
-                    .height(40)
+                    .width(42)
+                    .height(42)
                     .borderRadius(8)
                     .backgroundColor(getTheme(this.isDark).accentBg)
                     .fontColor(getTheme(this.isDark).accent)
@@ -844,7 +845,7 @@ export struct ForumPage {
                     .textAlign(TextAlign.Center)
                 }
 
-                Column({ space: 2 }) {
+                Column({ space: 4 }) {
                   Row({ space: 6 }) {
                     if (this.forumInfo.official) {
                       Text('官方')
@@ -854,6 +855,44 @@ export struct ForumPage {
                         .borderRadius(4)
                         .padding({ left: 5, right: 5, top: 1, bottom: 1 })
                     }
+
+                    Blank()
+
+                    Button(this.isLocalPinned ? '已常用' : '置顶常用')
+                      .fontSize(11)
+                      .height(26)
+                      .padding({ left: 8, right: 8 })
+                      .backgroundColor(getTheme(this.isDark).surfaceMuted)
+                      .fontColor(this.isLocalPinned ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary)
+                      .onClick(() => {
+                        this.toggleLocalPin();
+                      })
+
+                    Button(
+                      this.togglingFollow
+                        ? '处理中'
+                        : (this.forumInfo.isFollow ? '已关注' : '+ 关注')
+                    )
+                      .fontSize(11)
+                      .height(26)
+                      .padding({ left: 8, right: 8 })
+                      .backgroundColor(
+                        this.forumInfo.isFollow ? getTheme(this.isDark).surfaceMuted : getTheme(this.isDark).accentSolid
+                      )
+                      .fontColor(this.forumInfo.isFollow ? getTheme(this.isDark).textPrimary : Color.White)
+                      .enabled(!this.togglingFollow)
+                      .onClick(() => {
+                        this.toggleOfficialFollow();
+                      })
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Center)
+
+                  Flex({
+                    wrap: FlexWrap.Wrap,
+                    alignItems: ItemAlign.Center,
+                    space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(2) }
+                  }) {
                     Text(`关注 ${this.forumInfo.followers}`)
                       .fontSize(11)
                       .fontColor(getTheme(this.isDark).textSecondary)
@@ -864,48 +903,27 @@ export struct ForumPage {
                       .fontSize(11)
                       .fontColor(getTheme(this.isDark).accent)
                   }
-                  if (this.forumInfo.info.length > 0) {
-                    Text(this.forumInfo.info)
-                      .fontSize(11)
-                      .fontColor(getTheme(this.isDark).textMuted)
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  }
+                  .width('100%')
                 }
                 .layoutWeight(1)
                 .alignItems(HorizontalAlign.Start)
-
-                Button(this.isLocalPinned ? '已常用' : '置顶常用')
-                  .fontSize(11)
-                  .height(26)
-                  .padding({ left: 8, right: 8 })
-                  .backgroundColor(getTheme(this.isDark).surfaceMuted)
-                  .fontColor(this.isLocalPinned ? getTheme(this.isDark).accent : getTheme(this.isDark).textSecondary)
-                  .onClick(() => {
-                    this.toggleLocalPin();
-                  })
-
-                Button(
-                  this.togglingFollow
-                    ? '处理中'
-                    : (this.forumInfo.isFollow ? '已关注' : '+ 关注')
-                )
-                  .fontSize(11)
-                  .height(26)
-                  .padding({ left: 8, right: 8 })
-                  .backgroundColor(
-                    this.forumInfo.isFollow ? getTheme(this.isDark).surfaceMuted : getTheme(this.isDark).accentSolid
-                  )
-                  .fontColor(this.forumInfo.isFollow ? getTheme(this.isDark).textPrimary : Color.White)
-                  .enabled(!this.togglingFollow)
-                  .onClick(() => {
-                    this.toggleOfficialFollow();
-                  })
               }
               .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              if (this.forumInfo.info.length > 0) {
+                Text(this.forumInfo.info)
+                  .width('100%')
+                  .fontSize(11)
+                  .lineHeight(16)
+                  .fontColor(getTheme(this.isDark).textMuted)
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
             }
             .width('100%')
             .padding({ left: 16, right: 16, bottom: 8 })
+            .alignItems(HorizontalAlign.Start)
           }
 
           Row({ space: 8 }) {

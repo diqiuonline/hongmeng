@@ -4,6 +4,18 @@
 
 ---
 
+## 界面预览
+
+| 首页版块与签到 | 版块详情与置顶 | 今日热帖排行 | 我的与资产概览 |
+| :---: | :---: | :---: | :---: |
+| <img src="./docs/screenshots/01-home-forums.jpg" width="200" alt="首页版块与签到" /> | <img src="./docs/screenshots/02-forum-detail.jpg" width="200" alt="版块详情与置顶" /> | <img src="./docs/screenshots/03-hot-threads.jpg" width="200" alt="今日热帖排行" /> | <img src="./docs/screenshots/04-mine.jpg" width="200" alt="我的与资产概览" /> |
+
+| 个人主页与多 Tab | 站内消息通知 | 龙币评分记录 |
+| :---: | :---: | :---: |
+| <img src="./docs/screenshots/05-user-profile.jpg" width="200" alt="个人主页与多 Tab" /> | <img src="./docs/screenshots/06-notifications.jpg" width="200" alt="站内消息通知" /> | <img src="./docs/screenshots/07-rate-notices.jpg" width="200" alt="龙币评分记录" /> |
+
+---
+
 ## 1. 功能特性
 
 ### 首页与导航交互
@@ -97,8 +109,9 @@ hdc install -r entry/build/default/outputs/default/entry-default-signed.hap
 ```text
 lkong-harmony/
 ├─ AppScope/
-│  ├─ app.json5                       # 应用包名与版本信息（当前 1.7.0 / 1007000）
+│  ├─ app.json5                       # 应用包名与版本信息（当前 1.7.1 / 1007001）
 │  └─ resources/base/element/string.json
+├─ docs/screenshots/                  # 应用实机界面预览截图
 ├─ entry/src/main/
 │  ├─ module.json5                    # 权限（仅 INTERNET）、phone+tablet 与 lkong.com 深链声明
 │  ├─ resources/base/profile/backup_config.json  # 禁用云备份保护本地登录凭据

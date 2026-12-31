@@ -14,7 +14,7 @@ import { CookieStore } from '../store/CookieStore';
 import { DisplayPrefs } from '../store/DisplayPrefs';
 import { StateView } from '../components/StateView';
 import { safeAvatarInitial } from '../utils/AvatarUtils';
-import { renderPostSummary } from '../utils/ContentUtils';
+import { renderPmSummary, renderPostSummary } from '../utils/ContentUtils';
 import {
   KEY_NOTICE_COUNT_DIRTY,
   KEY_PM_LIST_DIRTY,
@@ -1602,7 +1602,7 @@ export struct NotificationsPage {
                   .width('100%')
 
                   Row({ space: 8 }) {
-                    Text(item.content.length > 0 ? renderPostSummary(item.content, 60) : '（图片/无内容）')
+                    Text(item.content.length > 0 ? renderPmSummary(item.content, 60) : '（图片/无内容）')
                       .fontSize(13)
                       .fontColor(getTheme(this.isDark).textSecondary)
                       .maxLines(1)

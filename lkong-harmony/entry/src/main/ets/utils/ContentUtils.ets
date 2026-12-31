@@ -393,6 +393,24 @@ function mergeNodeStyle(
   return merged;
 }
 
+function parseEditorJsonToBlocks(parsed: Object): PostBlock[] {
+  const blocks: PostBlock[] = [];
+  const pending: PostInline[] = [];
+  collectJsonBlocks(parsed, blocks, pending, BlockKind.PARAGRAPH, emptyStyle());
+  flushInlines(blocks, pending, BlockKind.PARAGRAPH);
+  if (blocks.length > 0) {
+    return blocks;
+  }
+
+  const values: string[] = [];
+  collectTextValues(parsed, values);
+  const fallback = values.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (fallback.length > 0) {
+    return [createTextParagraph(fallback)];
+  }
+  return [createTextParagraph('（无内容）')];
+}
+
 export function parsePostBlocks(raw: string): PostBlock[] {
   if (raw.length === 0) {
     return [createTextParagraph('（无内容）')];
@@ -400,24 +418,128 @@ export function parsePostBlocks(raw: string): PostBlock[] {
 
   const attempt = tryParseEditorJson(raw);
   if (attempt.ok && attempt.value !== null) {
-    const blocks: PostBlock[] = [];
-    const pending: PostInline[] = [];
-    collectJsonBlocks(attempt.value, blocks, pending, BlockKind.PARAGRAPH, emptyStyle());
-    flushInlines(blocks, pending, BlockKind.PARAGRAPH);
-    if (blocks.length > 0) {
-      return blocks;
-    }
-
-    const values: string[] = [];
-    collectTextValues(attempt.value, values);
-    const fallback = values.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-    if (fallback.length > 0) {
-      return [createTextParagraph(fallback)];
-    }
-    return [createTextParagraph('（无内容）')];
+    return parseEditorJsonToBlocks(attempt.value);
   }
 
   return parseHtmlToBlocks(raw);
+}
+
+function isStrictSlateBlockNode(item: Object): boolean {
+  if (item === null || item === undefined || typeof item !== 'object' || Array.isArray(item)) {
+    return false;
+  }
+  const rec = asRecord(item);
+  const type = pickString(rec, ['type']);
+  if (type === 'paragraph') {
+    return Array.isArray(rec['children']) || Array.isArray(rec['content']);
+  }
+  if (type === 'image') {
+    return (
+      typeof rec['imageKey'] === 'string' ||
+      typeof rec['url'] === 'string' ||
+      typeof rec['src'] === 'string'
+    );
+  }
+  if (
+    type === 'blockquote' || type === 'block-quote' ||
+    type === 'heading' || type === 'heading-one' || type === 'heading-two' || type === 'heading-three' ||
+    type === 'code-block' || type === 'codeBlock' || type === 'code_block' ||
+    type === 'bulleted-list' || type === 'bulletList' || type === 'bullet_list' ||
+    type === 'numbered-list' || type === 'orderedList' || type === 'ordered_list'
+  ) {
+    return Array.isArray(rec['children']) || Array.isArray(rec['content']) || typeof rec['text'] === 'string';
+  }
+  if (type === 'divider' || type === 'horizontalRule' || type === 'horizontal_rule' ||
+    type === 'video' || type === 'poll') {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 严格识别形如 `[{"type":"paragraph","children":[{"text":"..."}]}]` 的 Slate 块数组，
+ * 避免误伤普通聊天里用户发送的任意 JSON 代码片段。
+ */
+function tryParseStrictSlateArray(raw: string): Object[] | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as Object;
+    if (!Array.isArray(parsed)) {
+      return null;
+    }
+    const arr = parsed as Object[];
+    if (arr.length === 0) {
+      return null;
+    }
+    for (const item of arr) {
+      if (!isStrictSlateBlockNode(item)) {
+        return null;
+      }
+    }
+    return arr;
+  } catch (e) {
+    return null;
+  }
+}
+
+function extractPurePlainTextFromBlocks(blocks: PostBlock[]): string {
+  if (blocks.length === 0) {
+    return '';
+  }
+  const lines: string[] = [];
+  for (const blk of blocks) {
+    if (blk.kind !== BlockKind.PARAGRAPH || blk.inlines.length === 0) {
+      return '';
+    }
+    const parts: string[] = [];
+    for (const inline of blk.inlines) {
+      if (inline.kind !== InlineKind.TEXT || !isPlainStyle(inline)) {
+        return '';
+      }
+      parts.push(inline.text);
+    }
+    lines.push(parts.join(''));
+  }
+  return lines.join('\n').trim();
+}
+
+function expandPmEmotionTokens(blocks: PostBlock[]): PostBlock[] {
+  for (const blk of blocks) {
+    if (blk.inlines.length === 0 || blk.kind === BlockKind.CODE_BLOCK) {
+      continue;
+    }
+    let needsExpand = false;
+    for (const inline of blk.inlines) {
+      if (inline.kind === InlineKind.TEXT && !inline.code && inline.href.length === 0 && inline.text.includes('[em')) {
+        needsExpand = true;
+        break;
+      }
+    }
+    if (!needsExpand) {
+      continue;
+    }
+    const expanded: PostInline[] = [];
+    for (const inline of blk.inlines) {
+      if (inline.kind === InlineKind.TEXT && !inline.code && inline.href.length === 0 && inline.text.includes('[em')) {
+        const style: InlineStyle = {
+          href: inline.href,
+          bold: inline.bold,
+          italic: inline.italic,
+          underline: inline.underline,
+          strike: inline.strike,
+          code: inline.code
+        };
+        appendPlainTextWithEmotions(expanded, inline.text, style);
+      } else {
+        expanded.push(inline);
+      }
+    }
+    blk.inlines = expanded;
+  }
+  return blocks;
 }
 
 function isStandaloneImageUrl(text: string): boolean {
@@ -434,7 +556,8 @@ function isStandaloneImageUrl(text: string): boolean {
 
 /**
  * 私信专用的块级解析入口：除标准 Slate JSON 与 HTML 外，兼容 sendImageMessage / 历史消息可能出现的
- * 纯 imageKey 对象、相对路径 `/images/...`、裸图片 URL 与纯文本 `[emN]` 表情占位。
+ * 纯 imageKey 对象、相对路径 `/images/...`、裸图片 URL、纯文本 `[emN]` 表情占位，
+ * 以及被服务端 HTML 转义/包裹或二次封装的历史 Slate JSON 私信。
  */
 export function parsePmMessageBlocks(raw: string): PostBlock[] {
   const trimmed = raw.trim();
@@ -470,7 +593,68 @@ export function parsePmMessageBlocks(raw: string): PostBlock[] {
       // 忽略，走常规解析。
     }
   }
-  return parsePostBlocks(raw);
+
+  const attempt = tryParseEditorJson(raw);
+  if (attempt.ok && attempt.value !== null) {
+    let blocks = parseEditorJsonToBlocks(attempt.value);
+    const plain = extractPurePlainTextFromBlocks(blocks);
+    const innerSlate = plain.length > 0 ? tryParseStrictSlateArray(plain) : null;
+    if (innerSlate !== null) {
+      blocks = parseEditorJsonToBlocks(innerSlate);
+    }
+    return expandPmEmotionTokens(blocks);
+  }
+
+  const unescaped = decodeHtmlEntities(stripKnownHtmlTags(raw)).trim();
+  const legacySlate = tryParseStrictSlateArray(unescaped);
+  if (legacySlate !== null) {
+    return expandPmEmotionTokens(parseEditorJsonToBlocks(legacySlate));
+  }
+
+  return parseHtmlToBlocks(raw);
+}
+
+/**
+ * 私信会话列表摘要：与聊天页解析口径保持一致，正确汇总图片、表情与历史 JSON 兼容消息。
+ */
+export function renderPmSummary(raw: string, maxLength: number = 60): string {
+  if (raw.trim().length === 0) {
+    return '（图片/无内容）';
+  }
+  const blocks = parsePmMessageBlocks(raw);
+  const parts: string[] = [];
+  for (const blk of blocks) {
+    if (blk.kind === BlockKind.IMAGE) {
+      parts.push('[图片]');
+    } else if (blk.kind === BlockKind.VIDEO) {
+      parts.push('[视频]');
+    } else if (blk.kind === BlockKind.POLL) {
+      parts.push('[投票]');
+    } else if (blk.kind === BlockKind.DIVIDER) {
+      parts.push('---');
+    } else {
+      const lineParts: string[] = [];
+      for (const inline of blk.inlines) {
+        if (inline.kind === InlineKind.EMOTION) {
+          lineParts.push('[表情]');
+        } else if (inline.text.length > 0) {
+          lineParts.push(inline.text);
+        }
+      }
+      const line = lineParts.join('').trim();
+      if (line.length > 0) {
+        parts.push(line);
+      }
+    }
+  }
+  const plain = parts.join(' ').replace(/\s+/g, ' ').trim();
+  if (plain.length === 0) {
+    return '（无内容）';
+  }
+  if (plain.length <= maxLength) {
+    return plain;
+  }
+  return `${plain.slice(0, maxLength)}...`;
 }
 
 export function extractImagesFromContent(
