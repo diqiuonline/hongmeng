@@ -56,29 +56,41 @@
 
 ---
 
-## 2. 编译与真机部署
+## 2. 安装、编译与真机部署
 
-### 环境要求
+### 方式一：下载未签名包 + 社区自签名工具直接安装（推荐，免装 DevEco Studio）
+
+适合只想快速在自己设备体验的用户：
+
+1. **下载未签名包**：前往仓库 [Releases](https://github.com/diqiuonline/hongmeng/releases) 下载最新版 `lkong-harmony-default-unsigned.app`（如所用工具仅支持 `.hap`，可将 `.app` 后缀改为 `.zip` 解压，取出其中的 `.hap` 文件使用）。
+2. **开启手机开发者模式与 USB 调试**：
+   - 在 HarmonyOS 手机上打开 **设置 → 关于本机**，连续点击 **软件版本** 多次，直至提示已开启开发者模式。
+   - 返回 **设置 → 系统 → 开发者选项**，打开 **USB 调试** 开关。
+   - 使用支持数据传输的 USB 线连接电脑，在手机弹窗中点击 **信任此设备 / 允许 USB 调试**。
+3. **使用社区开源自签名工具安装**：下载并打开下列任意一款社区开源工具，导入未签名包，按提示登录个人华为开发者账号（需已完成实名认证），工具会自动申请绑定当前设备的个人调试证书并直接安装到手机：
+   - **[auto-installer（小白调试助手）](https://github.com/likuai2010/auto-installer)**：跨平台（Windows / macOS / Linux）图形化工具，支持拖入 `.app` / `.hap` 自动完成华为账号调试签名并通过 `hdc` 一键安装到真机。
+   - **[HoKit](https://github.com/yabi-zzh/HoKit)**：一站式 HarmonyOS NEXT 桌面辅助工具，集成应用一键重签名安装、设备管理、投屏与安装包解析。
+   - **[HapSign](https://github.com/guantw/HapSign)**：轻量级自动调试签名与安装工具，支持唤起浏览器授权华为账号，自动完成本地签名与 `hdc` 安装。
+   - **[hpack](https://github.com/iHongRen/hpack)**：命令行签名工具（`pip install harmony-hpack`），适合习惯终端的开发者快速完成 `.app` / `.hap` 签名。
+
+> [!TIP]
+> 社区工具本质上是使用**你本人的华为开发者账号**为未签名包签发绑定本机 UDID 的调试签名（不包含他人私钥）；调试证书到期后重新签名覆盖安装即可，本地配置与缓存不会丢失。
+
+### 方式二：拉取源码使用 DevEco Studio 自行编译 + `hdc install`
+
+#### 环境要求
 
 - **DevEco Studio**（HarmonyOS NEXT API 26 SDK）
 - **Node.js**（可使用 DevEco Studio 自带版本）
 - **Python 3**（可选，用于运行低 CPU 限核构建脚本）
 
-### 方式一：开启手机开发者模式通过 `hdc install` 安装（推荐）
-
-#### 第 1 步：开启手机开发者模式与 USB 调试
-
-1. 在 HarmonyOS 手机上打开 **设置 → 关于本机**，连续点击 **软件版本** 多次，直至提示已开启开发者模式。
-2. 返回 **设置 → 系统 → 开发者选项**，打开 **USB 调试** 开关。
-3. 使用数据线将手机连接至电脑，并在手机弹窗中点击 **信任此设备**。
-
-#### 第 2 步：配置调试签名
+#### 第 1 步：配置调试签名
 
 1. 使用 DevEco Studio 打开 `lkong-harmony/` 工程目录。
 2. 如需修改包名，可先编辑 `AppScope/app.json5` 中的 `bundleName`（默认为 `com.nihaoa.lkong`）。
 3. 打开菜单 **File → Project Structure → Project → Signing Configs**，登录华为开发者账号并勾选 **Automatically generate signature** 自动生成调试签名配置，点击 **Apply / OK** 保存。
 
-#### 第 3 步：构建并安装到真机
+#### 第 2 步：构建并安装到真机（需按方式一第 2 步开启开发者模式与 USB 调试）
 
 - **图形界面直装**：在 DevEco Studio 顶部设备栏选择已连接的真机，点击 **Run** 按钮即可自动编译、签名并安装。
 - **命令行构建 + `hdc install`**：
@@ -98,7 +110,7 @@ hdc install -r entry/build/default/outputs/default/entry-default-signed.hap
 
 > 如仅用于 DevEco 本地模拟器调试，可直接安装未签名产物 `entry/build/default/outputs/default/entry-default-unsigned.hap`。
 
-### 方式二：免开发者模式（AGC 内部测试通道）
+### 方式三：免开发者模式（AGC 内部测试通道）
 
 如不便在手机开启开发者模式，也可自行配置 `sign/` 签名材料后运行 `python scripts/rebuild_and_sign.py --cores 4` 构建并签名 Release APP 包，通过华为 AppGallery Connect 内部测试（AppTest）通道安装到真机。
 

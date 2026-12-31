@@ -31,16 +31,27 @@ hongmeng/
 
 ---
 
-## 3. 环境要求与构建指南
+## 3. 安装部署与构建指南
 
-### 3.1 基础环境
+### 3.1 快速部署到自己的设备（未签名包 + 社区自签名工具，推荐）
+
+如不希望安装完整的 DevEco Studio，可直接从 [Releases](https://github.com/diqiuonline/hongmeng/releases) 下载未签名包（如 `lkong-harmony-default-unsigned.app`；若工具仅支持 `.hap`，可将 `.app` 改为 `.zip` 解压获取其中的 `.hap`），配合社区开源自签名工具安装到自己的 HarmonyOS NEXT 设备：
+
+1. **开启开发者模式**：在手机打开 **设置 → 关于本机**，连续点击 **软件版本** 多次激活开发者模式；返回 **设置 → 系统 → 开发者选项** 开启 **USB 调试**，用数据线连接电脑并点击 **信任此设备**。
+2. **推荐社区自签名/装机工具**（使用本人实名华为开发者账号自动签名并直装）：
+   - **[auto-installer（小白调试助手）](https://github.com/likuai2010/auto-installer)**：跨平台图形化工具，拖入 `.app` / `.hap` 即可自动申请调试签名并推送安装。
+   - **[HoKit](https://github.com/yabi-zzh/HoKit)**：一站式 HarmonyOS NEXT 桌面工具，支持应用一键重签名安装与设备管理。
+   - **[HapSign](https://github.com/guantw/HapSign)**：轻量级自动调试签名与 `hdc` 安装工具。
+   - **[hpack](https://github.com/iHongRen/hpack)**：命令行签名工具（`pip install harmony-hpack`），适合终端签名。
+
+### 3.2 源码编译基础环境
 
 - **DevEco Studio**（HarmonyOS NEXT API 26 SDK）
 - **OHPM**（OpenHarmony Package Manager）
 - **Node.js**（可使用 DevEco Studio 自带版本）
 - **Python 3**（用于执行低占用构建与签名脚本）
 
-### 3.2 低优先级限核构建
+### 3.3 低优先级限核构建
 
 为避免编译期间占满全部 CPU 核心，本工作区默认采用 **低优先级 + 4 核心限制** 的构建方式（详见 [AGENTS.md](./AGENTS.md)）：
 
@@ -56,14 +67,14 @@ python scripts/rebuild_and_sign.py --cores 4
 ```
 
 > [!NOTE]
-> 本仓库不包含任何签名材料。调试真机建议直接开启手机开发者模式配合 DevEco Studio 调试签名与 `hdc install` 安装（见各子项目 README）；若需免开发者模式安装，也可自行签名后通过 AppGallery Connect 内部测试（AppTest）通道安装。
+> 本仓库不包含任何个人签名材料。普通体验推荐使用 [Releases](https://github.com/diqiuonline/hongmeng/releases) 中的未签名包配合上述社区工具开启开发者模式直接安装；源码调试可直接配合 DevEco Studio 与 `hdc install` 安装；若需免开发者模式安装，也可自行签名后通过 AppGallery Connect 内部测试（AppTest）通道安装。
 
 ---
 
 ## 4. 免责与合规声明
 
 - 本仓库中的所有应用均为**非官方第三方客户端**，与龙的天空（`lkong.com`）官方没有任何隶属、授权或合作关系，亦不主张任何第三方商标权。
-- 本仓库仅分享源码以供 HarmonyOS NEXT / ArkTS 技术学习与交流参考，**不提供预编译安装包**。
+- 本仓库仅分享源码及未签名构建产物供 HarmonyOS NEXT / ArkTS 技术学习与个人自签名体验，**不提供已签名的可分发成品安装包**。
 - 登录凭证（如 `Cookie`、`EGG_SESS`）仅保存在本地系统安全存储（`AssetStoreKit` / HUKS）或本地应用沙箱 `Preferences` 中（禁用云备份）；客户端不实现任何验证码破解、人机验证绕过或批量抓取功能。
 - 任何人获取、编译或运行本仓库代码时，须自行遵守目标服务平台的使用条款及相关法律法规，并自行承担使用风险。
 
